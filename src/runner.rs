@@ -3,6 +3,10 @@ use crate::exec::{self, Output};
 use std::path::Path;
 use std::time::Duration;
 
+pub fn job_key(kind: &str, id: &str) -> String {
+    format!("{}:{}", kind, id)
+}
+
 pub fn restic_bin(cfg: &Config) -> String {
     if !cfg.settings.binary.is_empty() {
         return config::expand(&cfg.settings.binary);
@@ -205,10 +209,21 @@ pub fn run_restic_job(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
     let bin = restic_bin(cfg);
     let env = restic_env(cfg, job);
     let log = config::log_path(cfg, "restic", &job.id);
+    let key = job_key("restic", &job.id);
+    if exec::is_running(&key) {
+        return Err(format!("{}: läuft bereits", job.name));
+    }
     let env_refs: Vec<(&str, String)> = env.clone();
     let args = restic_args_backup(job);
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let code = exec::run_logged(&bin, &args_ref, &env_refs, restic_timeout(job), &log)?;
+    let code = exec::run_logged(
+        &bin,
+        &args_ref,
+        &env_refs,
+        restic_timeout(job),
+        &log,
+        Some(&key),
+    )?;
     if code != 0 {
         return Ok(code);
     }
@@ -227,12 +242,17 @@ pub fn run_restic_job(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
         &env_refs,
         Duration::from_secs(3600),
         &log,
+        Some(&key),
     )?;
     Ok(code)
 }
 
 pub fn run_sync_job(cfg: &Config, job: &SyncJob) -> Result<i32, String> {
     let log = config::log_path(cfg, "sync", &job.id);
+    let key = job_key("sync", &job.id);
+    if exec::is_running(&key) {
+        return Err(format!("{}: läuft bereits", job.name));
+    }
     let stamp = exec::now_iso()
         .replace([':', '-'], "")
         .chars()
@@ -240,7 +260,14 @@ pub fn run_sync_job(cfg: &Config, job: &SyncJob) -> Result<i32, String> {
         .collect::<String>();
     let args = sync_args(job, &stamp);
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    exec::run_logged("rclone", &args_ref, &[], sync_timeout(job), &log)
+    exec::run_logged(
+        "rclone",
+        &args_ref,
+        &[],
+        sync_timeout(job),
+        &log,
+        Some(&key),
+    )
 }
 
 pub fn run_watchdog(cfg: &Config) -> Result<i32, String> {
@@ -502,7 +529,14 @@ pub fn restic_check(cfg: &Config, job: &ResticJob, read_data: bool) -> Result<i3
         args.push("5%".into());
     }
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    exec::run_logged(&bin, &args_ref, &env, Duration::from_secs(12 * 3600), &log)
+    exec::run_logged(
+        &bin,
+        &args_ref,
+        &env,
+        Duration::from_secs(12 * 3600),
+        &log,
+        Some(&job_key("check", &job.id)),
+    )
 }
 
 /// Entfernt nicht mehr benötigte Daten (restic prune).
@@ -512,7 +546,14 @@ pub fn restic_prune(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
     let log = config::log_path(cfg, "prune", &job.id);
     let args = ["prune".to_string()];
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    exec::run_logged(&bin, &args_ref, &env, Duration::from_secs(12 * 3600), &log)
+    exec::run_logged(
+        &bin,
+        &args_ref,
+        &env,
+        Duration::from_secs(12 * 3600),
+        &log,
+        Some(&job_key("prune", &job.id)),
+    )
 }
 
 /// Legt ein neues Repository an.
@@ -522,7 +563,14 @@ pub fn restic_init(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
     let log = config::log_path(cfg, "init", &job.id);
     let args = ["init".to_string()];
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    exec::run_logged(&bin, &args_ref, &env, Duration::from_secs(600), &log)
+    exec::run_logged(
+        &bin,
+        &args_ref,
+        &env,
+        Duration::from_secs(600),
+        &log,
+        Some(&job_key("init", &job.id)),
+    )
 }
 
 pub fn restic_restore(
@@ -555,7 +603,14 @@ pub fn restic_restore(
         args.push("-v".into());
     }
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    exec::run_logged(&bin, &args_ref, &env, Duration::from_secs(6 * 3600), &log)
+    exec::run_logged(
+        &bin,
+        &args_ref,
+        &env,
+        Duration::from_secs(6 * 3600),
+        &log,
+        Some(&job_key("restore", &job.id)),
+    )
 }
 
 pub fn open_in_filemanager(path: &str) -> Result<(), String> {

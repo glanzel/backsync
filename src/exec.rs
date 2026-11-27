@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,11 +45,71 @@ fn base(cmd: &str, args: &[&str], envs: &[(&str, String)]) -> Command {
 }
 
 fn kill_group(pgid: i32) {
+    // `--` ist nötig: sonst interpretiert kill die negative Gruppen-ID als
+    // Signalangabe und beendet nichts.
     let _ = Command::new("kill")
-        .args(["-TERM", &format!("-{}", pgid)])
+        .args(["-TERM", "--", &format!("-{}", pgid)])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+/// Laufende Prozessgruppen, die aus der Oberfläche gestartet wurden.
+/// Schlüssel ist z. B. `restic:dokumente`. Nur so lässt sich ein Lauf, der
+/// nicht über systemd läuft, gezielt wieder abbrechen.
+fn running_map() -> &'static Mutex<HashMap<String, i32>> {
+    static RUNNING: OnceLock<Mutex<HashMap<String, i32>>> = OnceLock::new();
+    RUNNING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct RunningGuard(Option<String>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        if let Some(key) = &self.0 {
+            unregister_running(key);
+        }
+    }
+}
+
+fn register_running(key: &str, pgid: i32) {
+    if key.is_empty() {
+        return;
+    }
+    running_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_string(), pgid);
+}
+
+fn unregister_running(key: &str) {
+    running_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+}
+
+pub fn is_running(key: &str) -> bool {
+    !key.is_empty()
+        && running_map()
+            .lock()
+            .map(|m| m.contains_key(key))
+            .unwrap_or(false)
+}
+
+/// Bricht eine laufende Prozessgruppe ab. Gibt `false` zurück, wenn unter
+/// diesem Schlüssel nichts läuft.
+pub fn cancel_running(key: &str) -> bool {
+    let pgid = running_map().lock().ok().and_then(|m| m.get(key).copied());
+    match pgid {
+        Some(pgid) => {
+            kill_group(pgid);
+            // Kurz warten, damit die Anzeige nicht sofort wieder „läuft“ meldet.
+            thread::sleep(Duration::from_millis(300));
+            true
+        }
+        None => false,
+    }
 }
 
 pub fn run(cmd: &str, args: &[&str], envs: &[(&str, String)], timeout: Duration) -> Output {
@@ -126,13 +188,15 @@ pub fn run(cmd: &str, args: &[&str], envs: &[(&str, String)], timeout: Duration)
 }
 
 /// Führt ein Kommando aus und schreibt Ausgabe laufend in eine Logdatei.
-/// Rückgabe: Exit-Code (124 bei Timeout).
+/// Rückgabe: Exit-Code (124 bei Timeout). `cancel_key` macht den Lauf über
+/// [`cancel_running`] abbrechbar.
 pub fn run_logged(
     cmd: &str,
     args: &[&str],
     envs: &[(&str, String)],
     timeout: Duration,
     logfile: &Path,
+    cancel_key: Option<&str>,
 ) -> Result<i32, String> {
     if let Some(dir) = logfile.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Logordner {}: {}", dir.display(), e))?;
@@ -150,6 +214,10 @@ pub fn run_logged(
         .spawn()
         .map_err(|e| format!("{}: {}", cmd, e))?;
     let pgid = child.id() as i32;
+    if let Some(key) = cancel_key {
+        register_running(key, pgid);
+    }
+    let _running = cancel_key.map(|k| RunningGuard(Some(k.to_string())));
 
     let mut writers = Vec::new();
     if let Some(out) = child.stdout.take() {
@@ -272,4 +340,43 @@ pub fn which(candidates: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_stops_running_process_group() {
+        let dir = std::env::temp_dir().join(format!("backup-status-cancel-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("test.log");
+        let thread_log = log.clone();
+        let handle = thread::spawn(move || {
+            run_logged(
+                "sh",
+                &["-c", "sleep 30"],
+                &[],
+                Duration::from_secs(60),
+                &thread_log,
+                Some("test:cancel"),
+            )
+        });
+
+        let mut registered = false;
+        for _ in 0..200 {
+            if is_running("test:cancel") {
+                registered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(registered, "Lauf wurde nicht registriert");
+
+        assert!(cancel_running("test:cancel"));
+        let code = handle.join().expect("Thread").expect("Lauf");
+        assert_ne!(code, 0, "abgebrochener Lauf darf nicht 0 liefern");
+        assert!(!is_running("test:cancel"));
+        let _ = fs::remove_dir_all(dir);
+    }
 }

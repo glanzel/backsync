@@ -75,7 +75,11 @@ checkers = 8
 ```
 
 Mehrere `[[restic]]`- und `[[sync]]`-Blöcke sind erlaubt – jeder Job bekommt
-eigene Units, eigenes Log und eigene Kennung.
+eigene Units, eigenes Log und eigene Kennung. Ein Restic-Job darf mehrere
+`paths` haben; sie landen gemeinsam in einem Snapshot (wie in der
+übernommenen Altinstallation mit `/home/glanzel/dok` und `/var/code`). Wer
+getrennte Einträge und getrennte Snapshot-Verläufe möchte, legt dafür zwei
+Jobs an.
 
 ## Ohne Oberfläche
 
@@ -112,7 +116,11 @@ linke Zeitleiste mit den letzten Läufen, Hero-Zeile mit Kennzahlen und
 Filter-Reitern, darunter flache Listen statt Karten.
 
 - Jobs anlegen, Ordner hinzufügen/entfernen, Zeitpläne und Aufbewahrung ändern
-  → wird sofort in `config.toml` gespeichert
+  → wird sofort in `config.toml` gespeichert. Ordner kommen über den
+  Dateisystem-Dialog (zenity, qarma, yad oder kdialog) oder als Pfad hinein.
+- Läufe per Hand starten und wieder abbrechen – in der Übersicht und im
+  jeweiligen Job. Abbrechen stoppt bei installierten Units `systemctl stop`,
+  sonst die vom Fenster gestartete Prozessgruppe.
 - Wiederherstellen: Snapshot wählen, im Snapshot browsen oder nach Dateien
   suchen, Zielordner wählen, optional Probelauf
 - Verlauf: Datei über alle Snapshots suchen, je Treffer eine Version wählen und

@@ -111,6 +111,12 @@ async fn run_job(kind: String, id: String) -> Result<(), String> {
         }
         .ok_or_else(|| format!("unbekannter Job: {} {}", kind, id))?;
 
+        if matches!(kind.as_str(), "restic" | "sync")
+            && exec::is_running(&runner::job_key(&kind, &id))
+        {
+            return Err("Der Job läuft bereits".into());
+        }
+
         let installed = units::is_installed(&unit);
         if installed {
             let mut child = Command::new("systemctl")
@@ -139,30 +145,128 @@ async fn run_job(kind: String, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn pick_folder() -> Option<String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let out = Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--directory",
-                "--title=Ordner auswählen",
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+async fn cancel_job(kind: String, id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = config::load();
+        let unit = match kind.as_str() {
+            "restic" => config::find_restic(&cfg, &id).map(config::restic_unit),
+            "sync" => config::find_sync(&cfg, &id).map(config::sync_unit),
+            "watchdog" => Some(config::watchdog_unit(&cfg)),
+            _ => None,
         }
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if p.is_empty() {
-            None
-        } else {
-            Some(p)
+        .ok_or_else(|| format!("unbekannter Job: {} {}", kind, id))?;
+
+        let mut stopped = false;
+        if units::is_installed(&unit) {
+            let out = exec::run(
+                "systemctl",
+                &["--user", "stop", &unit],
+                &[],
+                Duration::from_secs(20),
+            );
+            stopped = out.ok();
         }
+        if matches!(kind.as_str(), "restic" | "sync") {
+            stopped |= exec::cancel_running(&runner::job_key(&kind, &id));
+        }
+        Ok(stopped)
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|e| e.to_string())?
+}
+
+/// Öffnet einen möglichst natives Ordner-Auswahldialog. Gibt bei Abbruch
+/// eine leere Liste zurück.
+fn pick_dirs(multiple: bool) -> Result<Vec<String>, String> {
+    let start = format!(
+        "{}/",
+        config::home().to_string_lossy().trim_end_matches('/')
+    );
+    let mut errors: Vec<String> = Vec::new();
+
+    for bin in ["zenity", "qarma", "yad"] {
+        if exec::which(&[bin]).is_none() {
+            continue;
+        }
+        let mut args: Vec<String> = vec![
+            "--file-selection".into(),
+            "--directory".into(),
+            "--title=Ordner auswählen".into(),
+            format!("--filename={}", start),
+        ];
+        if bin == "zenity" {
+            args.push("--modal".into());
+        }
+        if multiple {
+            args.push("--multiple".into());
+            args.push("--separator=\n".into());
+        }
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = exec::run(bin, &refs, &[], Duration::from_secs(30 * 60));
+        if out.ok() {
+            return Ok(out
+                .stdout
+                .lines()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect());
+        }
+        if out.code == 1 {
+            return Ok(Vec::new());
+        }
+        errors.push(format!("{}: {}", bin, out.stderr.trim()));
+    }
+
+    if exec::which(&["kdialog"]).is_some() {
+        let home = config::home().to_string_lossy().into_owned();
+        let out = exec::run(
+            "kdialog",
+            &[
+                "--getexistingdirectory",
+                &home,
+                "--title",
+                "Ordner auswählen",
+            ],
+            &[],
+            Duration::from_secs(30 * 60),
+        );
+        if out.ok() {
+            let p = out.stdout.trim().to_string();
+            return Ok(if p.is_empty() { Vec::new() } else { vec![p] });
+        }
+        if out.code == 1 {
+            return Ok(Vec::new());
+        }
+        errors.push(format!("kdialog: {}", out.stderr.trim()));
+    }
+
+    let detail = errors
+        .into_iter()
+        .filter(|e| !e.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if detail.is_empty() {
+        Err(
+            "Kein Ordnerdialog gefunden. Bitte zenity, qarma, yad oder kdialog installieren."
+                .into(),
+        )
+    } else {
+        Err(detail)
+    }
+}
+
+#[tauri::command]
+async fn pick_folder() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| Ok(pick_dirs(false)?.into_iter().next()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn pick_folders() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| pick_dirs(true))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -709,7 +813,9 @@ fn run_ui() {
             remove_units,
             disable_legacy_units,
             run_job,
+            cancel_job,
             pick_folder,
+            pick_folders,
             add_paths,
             remove_path,
             snapshots,

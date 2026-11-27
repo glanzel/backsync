@@ -361,6 +361,9 @@ async function loadCfg() { cfg = await inv("config_get"); }
 async function loadFast() { try { st = await inv("status_fast"); } catch (e) {} }
 async function loadFull(force) { try { st = await inv(force ? "refresh" : "status"); } catch (e) {} }
 
+const stRestic = (id) => (st?.restic || []).find(x => x.id === id) || {};
+const stSync = (id) => (st?.sync || []).find(x => x.id === id) || {};
+
 function statusMeta() {
   const el = $("meta");
   if (!st) { el.innerHTML = ""; return; }
@@ -406,14 +409,18 @@ function jobRows() {
   for (const j of (s.restic || [])) {
     const snap = j.snapshot;
     const bad = j.failed;
+    const snapText = snap
+      ? ` · letzter Snapshot ${esc(snap.time)} · ${esc(snap.size)}`
+      : (s.partial ? " · Snapshots werden geladen …" : "");
     rows.push({
       kind: "backup",
       dot: !j.enabled ? "off" : bad ? "bad" : j.active ? "" : "warn",
       title: j.name,
-      sub: `${j.paths.length} Ordner · ${esc(j.repository)}${snap ? " · letzter Snapshot " + esc(snap.time) : ""}${snap ? " · " + esc(snap.size) : ""}`,
+      sub: `${j.paths.length} Ordner · ${esc(j.repository)}${snapText}${j.error ? " · " + esc(j.error) : ""}`,
       when: j.active ? "läuft" : (j.last || "–"),
       prog: j.progress || "",
       run: ["restic", j.id],
+      active: !!j.active,
       log: j.tail,
     });
   }
@@ -427,6 +434,7 @@ function jobRows() {
       when: j.active ? "läuft" : (j.last || "–"),
       prog: j.progress || "",
       run: ["sync", j.id],
+      active: !!j.active,
       log: j.tail,
     });
   }
@@ -462,7 +470,9 @@ function overviewRows() {
       </div>
       <div class="when">${esc(r.when)}</div>
       <div class="act">
-        <button class="btn quiet sm" data-run="${r.run[0]}" data-id="${esc(r.run[1])}">Jetzt</button>
+        ${r.active
+          ? `<button class="btn danger sm" data-cancel="${r.run[0]}" data-id="${esc(r.run[1])}">Abbrechen</button>`
+          : `<button class="btn quiet sm" data-run="${r.run[0]}" data-id="${esc(r.run[1])}">Starten</button>`}
       </div>
     </div>`).join("")}</div>`;
 }
@@ -488,7 +498,10 @@ function pageOverview() {
     </div>
     <div class="stats">
       <div class="stat"><div class="n">${s.jobs_total || 0}</div><div class="k">Jobs</div></div>
-      <div class="stat"><div class="n">${(s.restic || []).reduce((a, j) => a + (j.snapshots || 0), 0)}</div><div class="k">Snapshots</div></div>
+      <div class="stat"><div class="n">${(() => {
+        const n = (s.restic || []).reduce((a, j) => a + (j.snapshots || 0), 0);
+        return s.partial && !n ? "–" : n;
+      })()}</div><div class="k">Snapshots</div></div>
       <div class="stat"><div class="n ok">${s.jobs_ok || 0}</div><div class="k">In Ordnung</div></div>
       <div class="stat"><div class="n ${s.jobs_failed ? "bad" : ""}">${s.jobs_failed || 0}</div><div class="k">Probleme</div></div>
     </div>
@@ -510,16 +523,19 @@ let openBackup = null;
 
 function backupJob(job, idx) {
   const open = openBackup === idx;
+  const live = stRestic(job.id);
+  const running = !!live.active;
+  const dot = !job.enabled ? "off" : running ? "" : live.failed ? "bad" : "";
   const paths = (job.paths || []).map(p => `
     <div class="pathrow"><span class="p">${esc(p)}</span>
     <button data-rm-path="${idx}" data-path="${esc(p)}" title="Entfernen">×</button></div>`).join("")
     || '<div class="empty" style="padding:14px 0">Noch keine Ordner</div>';
   return `
   <div class="jobhead ${open ? "open" : ""}" data-open="${idx}">
-    <div class="dot ${job.enabled ? "" : "off"}"></div>
+    <div class="dot ${dot}"></div>
     <div class="grow">
       <div class="name">${esc(job.name || job.id)}</div>
-      <div class="desc">${esc(job.repository)} · ${(job.paths || []).length} Ordner · alle ${esc(job.schedule)}</div>
+      <div class="desc">${esc(job.repository)} · ${(job.paths || []).length} Ordner · alle ${esc(job.schedule)}${running ? " · läuft gerade" : ""}</div>
     </div>
     <span class="chev">▸</span>
   </div>
@@ -549,12 +565,18 @@ function backupJob(job, idx) {
     </div>
     <div class="section-title" style="margin-top:16px">Ordner</div>
     ${paths}
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+      <input type="text" id="path-manual-${idx}" placeholder="/pfad/zum/ordner" style="flex:1;min-width:200px">
+      <button class="btn ghost sm" data-add-manual="${idx}">Hinzufügen</button>
+      <button class="btn ghost sm" data-add-path="${idx}">Im Dateisystem wählen</button>
+    </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:18px">
-      <button class="btn ghost sm" data-add-path="${idx}">Ordner hinzufügen</button>
-      <button class="btn sm" data-run="restic" data-id="${esc(job.id)}">Jetzt sichern</button>
-      <button class="btn ghost sm" data-act="check" data-id="${esc(job.id)}">Prüfen</button>
-      <button class="btn ghost sm" data-act="prune" data-id="${esc(job.id)}">Aufräumen</button>
-      <button class="btn ghost sm" data-act="init" data-id="${esc(job.id)}">Repo anlegen</button>
+      ${running
+        ? `<button class="btn danger sm" data-cancel="restic" data-id="${esc(job.id)}">Lauf abbrechen</button>`
+        : `<button class="btn sm" data-run="restic" data-id="${esc(job.id)}">Jetzt sichern</button>`}
+      <button class="btn ghost sm" data-act="check" data-id="${esc(job.id)}" ${running ? "disabled" : ""}>Prüfen</button>
+      <button class="btn ghost sm" data-act="prune" data-id="${esc(job.id)}" ${running ? "disabled" : ""}>Aufräumen</button>
+      <button class="btn ghost sm" data-act="init" data-id="${esc(job.id)}" ${running ? "disabled" : ""}>Repo anlegen</button>
       <button class="btn danger sm" data-del="${idx}" style="margin-left:auto">Job löschen</button>
     </div>
     <div class="result" id="act-${idx}"></div>
@@ -582,12 +604,15 @@ let openSync = null;
 
 function syncJob(job, idx) {
   const open = openSync === idx;
+  const live = stSync(job.id);
+  const running = !!live.active;
+  const dot = !job.enabled ? "off" : running ? "" : live.failed ? "bad" : "";
   return `
   <div class="jobhead ${open ? "open" : ""}" data-open-sync="${idx}">
-    <div class="dot ${job.enabled ? "" : "off"}"></div>
+    <div class="dot ${dot}"></div>
     <div class="grow">
       <div class="name">${esc(job.name || job.id)}</div>
-      <div class="desc">${esc(job.source)} → ${esc(job.target)} · ${job.mode === "copy" ? "kopieren" : "abgleichen"} · alle ${esc(job.schedule)}</div>
+      <div class="desc">${esc(job.source)} → ${esc(job.target)} · ${job.mode === "copy" ? "kopieren" : "abgleichen"} · alle ${esc(job.schedule)}${running ? " · läuft gerade" : ""}</div>
     </div>
     <span class="chev">▸</span>
   </div>
@@ -595,7 +620,12 @@ function syncJob(job, idx) {
     <div class="fgrid">
       <div class="field"><label>Name</label><input type="text" data-f="name" value="${esc(job.name)}"></div>
       <div class="field"><label>Kennung</label><input type="text" data-f="id" value="${esc(job.id)}"></div>
-      <div class="field"><label>Quelle</label><input type="text" data-f="source" value="${esc(job.source)}"></div>
+      <div class="field"><label>Quelle</label>
+        <div style="display:flex;gap:8px">
+          <input type="text" data-f="source" value="${esc(job.source)}">
+          <button class="btn ghost sm" data-pick-source="${idx}">Wählen</button>
+        </div>
+      </div>
       <div class="field"><label>Ziel</label><input type="text" data-f="target" value="${esc(job.target)}"></div>
       <div class="field"><label>Modus</label><select data-f="mode">
         <option value="sync" ${job.mode === "sync" ? "selected" : ""}>synchronisieren</option>
@@ -611,7 +641,9 @@ function syncJob(job, idx) {
     </div>
     <label class="check"><input type="checkbox" data-f="enabled" ${job.enabled ? "checked" : ""}><span>aktiv</span></label>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
-      <button class="btn sm" data-run="sync" data-id="${esc(job.id)}">Jetzt abgleichen</button>
+      ${running
+        ? `<button class="btn danger sm" data-cancel="sync" data-id="${esc(job.id)}">Lauf abbrechen</button>`
+        : `<button class="btn sm" data-run="sync" data-id="${esc(job.id)}">Jetzt abgleichen</button>`}
       <button class="btn danger sm" data-del-sync="${idx}" style="margin-left:auto">Job löschen</button>
     </div>
   </div>` : ""}`;
@@ -929,7 +961,17 @@ async function doRun(kind, id) {
   try {
     await inv("run_job", { kind, id });
     toast("gestartet");
-    setTimeout(async () => { await loadFast(); render(); await loadFull(false); render(); }, 1500);
+    await loadFast(); render();
+    setTimeout(async () => { await loadFast(); render(); }, 1500);
+  } catch (e) { toast(String(e), true); }
+}
+
+async function doCancel(kind, id) {
+  try {
+    const stopped = await inv("cancel_job", { kind, id });
+    toast(stopped ? "Lauf abgebrochen" : "Es läuft gerade nichts");
+    await loadFast(); render();
+    setTimeout(async () => { await loadFull(true); render(); }, 1200);
   } catch (e) { toast(String(e), true); }
 }
 
@@ -949,6 +991,10 @@ function wire() {
   document.querySelectorAll("[data-run]").forEach(b => b.onclick = (ev) => {
     ev.stopPropagation();
     doRun(b.dataset.run, b.dataset.id);
+  });
+  document.querySelectorAll("[data-cancel]").forEach(b => b.onclick = (ev) => {
+    ev.stopPropagation();
+    doCancel(b.dataset.cancel, b.dataset.id);
   });
 
   const save = $("save"); if (save) save.onclick = () => saveCfg();
@@ -992,14 +1038,43 @@ function wire() {
 
   document.querySelectorAll("[data-add-path]").forEach(b => b.onclick = async () => {
     const idx = Number(b.dataset.addPath);
-    const dir = await inv("pick_folder");
-    if (!dir) return;
-    collectRestic();
-    const job = cfg.restic[idx];
-    if (!job.paths.includes(dir)) job.paths.push(dir);
     try {
-      cfg = await inv("add_paths", { jobId: job.id, paths: [dir] });
+      const dirs = await inv("pick_folders");
+      if (!dirs.length) return;
+      collectRestic();
+      cfg = await inv("add_paths", { jobId: cfg.restic[idx].id, paths: dirs });
+      await loadCfg(); openBackup = idx;
+      toast(dirs.length === 1 ? "Ordner hinzugefügt" : `${dirs.length} Ordner hinzugefügt`);
+      render();
+    } catch (e) { toast(String(e), true); }
+  });
+
+  document.querySelectorAll("[data-add-manual]").forEach(b => b.onclick = async () => {
+    const idx = Number(b.dataset.addManual);
+    const field = $("path-manual-" + idx);
+    const path = field ? field.value.trim() : "";
+    if (!path) return toast("Bitte einen Pfad eingeben", true);
+    try {
+      cfg = await inv("add_paths", { jobId: cfg.restic[idx].id, paths: [path] });
       await loadCfg(); openBackup = idx; toast("Ordner hinzugefügt"); render();
+    } catch (e) { toast(String(e), true); }
+  });
+  document.querySelectorAll("[data-add-manual]").forEach(b => {
+    const field = $("path-manual-" + b.dataset.addManual);
+    if (field) field.onkeydown = (e) => {
+      if (e.key === "Enter") { e.preventDefault(); b.click(); }
+    };
+  });
+
+  document.querySelectorAll("[data-pick-source]").forEach(b => b.onclick = async () => {
+    const idx = Number(b.dataset.pickSource);
+    try {
+      const dir = await inv("pick_folder");
+      if (!dir) return;
+      collectSync();
+      cfg.sync[idx].source = dir;
+      cfg = await inv("config_save", { cfg });
+      await loadCfg(); openSync = idx; toast("Quelle gesetzt"); render();
     } catch (e) { toast(String(e), true); }
   });
 
@@ -1043,7 +1118,10 @@ function wire() {
       rs.files = []; rs.selected = "";
       render(); browse();
     });
-    $("r-pick").onclick = async () => { const d = await inv("pick_folder"); if (d) $("r-target").value = d; };
+    $("r-pick").onclick = async () => {
+      try { const d = await inv("pick_folder"); if (d) $("r-target").value = d; }
+      catch (e) { toast(String(e), true); }
+    };
     $("r-clear").onclick = () => { rs.selected = ""; syncSelected(); renderFiles(); };
     $("r-do").onclick = async () => {
       const target = $("r-target").value.trim();
@@ -1090,7 +1168,10 @@ function wire() {
     document.querySelectorAll("[data-chose]").forEach(sel => sel.onchange = () => {
       hs.chosen[sel.dataset.chose] = sel.value;
     });
-    $("h-pick").onclick = async () => { const d = await inv("pick_folder"); if (d) $("h-target").value = d; };
+    $("h-pick").onclick = async () => {
+      try { const d = await inv("pick_folder"); if (d) $("h-target").value = d; }
+      catch (e) { toast(String(e), true); }
+    };
     $("h-restore").onclick = async () => {
       const target = $("h-target").value.trim();
       if (!target) return toast("Bitte Zielordner wählen", true);
@@ -1148,14 +1229,54 @@ function wire() {
 }
 
 /* ================= Start ================= */
+function activeKeys(s) {
+  const set = new Set();
+  for (const j of (s?.restic || [])) if (j.active) set.add("restic:" + j.id);
+  for (const j of (s?.sync || [])) if (j.active) set.add("sync:" + j.id);
+  return set;
+}
+
+let wasActive = new Set();
+let fastBusy = false;
+let fullBusy = false;
+
+async function tickFast() {
+  if (fastBusy) return;
+  fastBusy = true;
+  try {
+    await loadFast();
+    const now = activeKeys(st);
+    let ended = false;
+    for (const k of wasActive) if (!now.has(k)) ended = true;
+    wasActive = now;
+    // Gerade fertig geworden: Snapshot sofort neu holen statt auf den Cache zu warten.
+    if (ended) await loadFull(true);
+    render();
+  } finally { fastBusy = false; }
+}
+
+async function tickFull() {
+  if (fullBusy) return;
+  fullBusy = true;
+  try {
+    await loadFull(false);
+    wasActive = activeKeys(st);
+    render();
+  } finally { fullBusy = false; }
+}
+
 async function boot() {
   nav();
   try { cfg = await inv("config_get"); } catch (e) { cfg = { settings: {}, restic: [], sync: [] }; }
   await loadFast();
+  wasActive = activeKeys(st);
   render();
   inv("ready").catch(() => {});
-  loadFull(false).then(render);
-  setInterval(async () => { await loadFast(); render(); }, 20000);
+  await loadFull(false);
+  wasActive = activeKeys(st);
+  render();
+  setInterval(tickFast, 10000);
+  setInterval(tickFull, 45000);
 }
 boot();
 </script>

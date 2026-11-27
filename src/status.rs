@@ -100,11 +100,15 @@ pub struct Status {
 struct CachedJson {
     at: Instant,
     value: Option<serde_json::Value>,
+    /// Letzter Abruf war erfolgreich (auch bei leerem, aber gültigem Ergebnis).
+    ok: bool,
 }
 
 static CACHE: OnceLock<Mutex<std::collections::HashMap<String, CachedJson>>> = OnceLock::new();
 
 const TTL: Duration = Duration::from_secs(300);
+/// Snapshot-Listen ändern sich durch Läufe viel häufiger als Kontingente.
+const SNAPSHOT_TTL: Duration = Duration::from_secs(60);
 
 fn cache() -> &'static Mutex<std::collections::HashMap<String, CachedJson>> {
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
@@ -115,13 +119,22 @@ fn cached(
     force: bool,
     f: impl FnOnce() -> Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
+    cached_ttl(key, force, TTL, f)
+}
+
+fn cached_ttl(
+    key: &str,
+    force: bool,
+    ttl: Duration,
+    f: impl FnOnce() -> Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
     let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
     if !force {
         if let Some(c) = guard.get(key) {
             let effective = if c.value.is_none() {
-                TTL.min(Duration::from_secs(20))
+                ttl.min(Duration::from_secs(20))
             } else {
-                TTL
+                ttl
             };
             if c.at.elapsed() < effective {
                 return c.value.clone();
@@ -134,9 +147,64 @@ fn cached(
         CachedJson {
             at: Instant::now(),
             value: value.clone(),
+            ok: value.is_some(),
         },
     );
     value
+}
+
+/// Wie [`cached_ttl`], behält aber bei einem fehlgeschlagenen Abruf den
+/// zuletzt erfolgreichen Wert. Rückgabe: Wert und ob er aus einem
+/// erfolgreichen Abruf in diesem Durchlauf stammt.
+fn cached_keep_ttl(
+    key: &str,
+    force: bool,
+    ttl: Duration,
+    f: impl FnOnce() -> Option<serde_json::Value>,
+) -> (Option<serde_json::Value>, bool) {
+    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if !force {
+        if let Some(c) = guard.get(key) {
+            let effective = if c.ok {
+                ttl
+            } else {
+                ttl.min(Duration::from_secs(20))
+            };
+            if c.at.elapsed() < effective {
+                return (c.value.clone(), c.ok);
+            }
+        }
+    }
+    let value = f();
+    if value.is_some() {
+        guard.insert(
+            key.to_string(),
+            CachedJson {
+                at: Instant::now(),
+                value: value.clone(),
+                ok: true,
+            },
+        );
+        return (value, true);
+    }
+    if let Some(prev) = guard.get(key).and_then(|c| c.value.clone()) {
+        // Fehler nicht als neuen (leeren) Stand speichern; alten Wert behalten
+        // und den nächsten Versuch etwas hinauszögern.
+        if let Some(c) = guard.get_mut(key) {
+            c.at = Instant::now();
+            c.ok = false;
+        }
+        return (Some(prev), false);
+    }
+    guard.insert(
+        key.to_string(),
+        CachedJson {
+            at: Instant::now(),
+            value: None,
+            ok: false,
+        },
+    );
+    (None, false)
 }
 
 fn peek(key: &str) -> Option<serde_json::Value> {
@@ -335,8 +403,8 @@ pub fn collect(force: bool, network: bool) -> Status {
 
 fn restic_status(cfg: &Config, job: &ResticJob, force: bool, network: bool) -> ResticStatus {
     let key = format!("restic:{}", job.id);
-    let data = if network {
-        cached(&key, force, || {
+    let (data, fresh) = if network {
+        cached_keep_ttl(&key, force, SNAPSHOT_TTL, || {
             // Ein Abruf liefert Anzahl und neuesten Snapshot zugleich.
             runner::restic_snapshots(cfg, job, None).ok().map(|v| {
                 let mut arr: Vec<serde_json::Value> = v.as_array().cloned().unwrap_or_default();
@@ -345,7 +413,7 @@ fn restic_status(cfg: &Config, job: &ResticJob, force: bool, network: bool) -> R
             })
         })
     } else {
-        peek(&key)
+        (peek(&key), true)
     };
 
     let mut error = String::new();
@@ -353,17 +421,22 @@ fn restic_status(cfg: &Config, job: &ResticJob, force: bool, network: bool) -> R
         Some(v) => snapshot_of(v.clone()),
         None => None,
     };
-    if network && data.is_none() {
+    if network && !fresh {
         error = "Repository nicht erreichbar oder Passwort falsch".into();
     }
 
     let log_path = config::log_path(cfg, "restic", &job.id);
-    let unit = unit_info(
+    let mut unit = unit_info(
         &config::restic_unit(job),
         &config::restic_timer(job),
         &log_path.to_string_lossy(),
         5,
     );
+    // Läufe, die die Oberfläche ohne systemd startet, stehen in keiner Unit.
+    if exec::is_running(&runner::job_key("restic", &job.id)) {
+        unit.active = true;
+        unit.state = "running".into();
+    }
     let log = merged_log(&log_path, config::legacy_log("restic"));
     let progress = if unit.active {
         live_progress(&log)
@@ -381,6 +454,14 @@ fn restic_status(cfg: &Config, job: &ResticJob, force: bool, network: bool) -> R
     }
     history.sort_by(|a, b| b.ts.cmp(&a.ts));
     history.truncate(10);
+
+    if unit.last.trim().is_empty() || unit.last == "–" {
+        unit.last = snapshot
+            .as_ref()
+            .map(|s| s.time.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| last_run_from_log(&log));
+    }
 
     let snapshots = data
         .as_ref()
@@ -414,6 +495,21 @@ fn merged_log(own: &std::path::Path, legacy: Option<std::path::PathBuf>) -> Stri
     }
     text.push_str(&std::fs::read_to_string(own).unwrap_or_default());
     text
+}
+
+/// Letzter Lauf laut Log. Nötig, weil systemd bei manchen oneshot-Units keine
+/// ExecMainExitTimestamp mehr vorhält.
+fn last_run_from_log(log: &str) -> String {
+    for line in log.lines().rev() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("=== ") {
+            if rest.contains(" start:") {
+                let ts = rest.split_whitespace().next().unwrap_or("");
+                return exec::human(ts);
+            }
+        }
+    }
+    String::new()
 }
 
 fn live_progress(log: &str) -> String {
@@ -508,6 +604,10 @@ fn sync_status(cfg: &Config, job: &SyncJob) -> SyncStatus {
         &log_path.to_string_lossy(),
         5,
     );
+    if exec::is_running(&runner::job_key("sync", &job.id)) {
+        unit.active = true;
+        unit.state = "running".into();
+    }
     let log = merged_log(&log_path, config::legacy_log("sync"));
     let progress = if unit.active {
         live_progress(&log)
@@ -520,6 +620,9 @@ fn sync_status(cfg: &Config, job: &SyncJob) -> SyncStatus {
         .find(|l| l.contains("Sync fertig") || l.contains("Transferred:"))
     {
         unit.tail = line.trim().to_string();
+    }
+    if unit.last.trim().is_empty() || unit.last == "–" {
+        unit.last = last_run_from_log(&log);
     }
 
     SyncStatus {
