@@ -91,28 +91,22 @@ backsync apply        # schreibt den cron-Block (oder systemd-Timer)
 Ziele liegen **ausschließlich in rclone**. Die Zielliste wird bei jedem Laden
 aus der rclone-Konfiguration gelesen (`rclone config dump`). Neue
 S3-/SFTP-/WebDAV-/B2-Ziele werden über `rclone config create` angelegt, lokale
-Ordner werden zu rclone-`alias`-Remotes, und pCloud & Co. richtest du einmal mit
-`rclone config` ein – danach erscheinen sie automatisch als Ziel. Die
-Zugangsdaten bleiben in `~/.config/rclone/rclone.conf`.
+Ordner liegen als rclone-`alias`-Remotes vor, und pCloud & Co. richtest du
+einmal mit `rclone config` ein – danach erscheinen sie automatisch als Ziel.
+Die Zugangsdaten bleiben in `~/.config/rclone/rclone.conf`.
 
 Für restic wird daraus `repository = rclone:<remote>:<pfad>`, für Sync
-`target = <remote>:<pfad>`. Dadurch kann dieselbe Zielliste für beide
-Auftragsarten verwendet werden. Für Backup und Sync bitte unterschiedliche
-Pfade im Ziel verwenden, damit rclone keine restic-Repository-Dateien abgleicht.
+`target = <remote>:<pfad>`. Dadurch steht dieselbe Zielliste für beide
+Auftragsarten zur Verfügung. Für Backup und Sync bitte unterschiedliche Pfade
+im Ziel verwenden, damit rclone keine restic-Repository-Dateien abgleicht.
 
-Eine `[[target]]`-Sektion gibt es in der TOML nicht. Die Zielliste inklusive
-`repository`, `sync_target` und `rclone_remote` wird bei jedem Laden aus rclone
-abgeleitet. Dasselbe gilt für `repository`/`target` eines Auftrags, die sich aus
-Ziel + `target_path` ergeben. Auch Anzeigename und Beschreibung werden nicht
-separat gespeichert – der Name des rclone-Remotes ist der Anzeigename;
-umbenennen mit `rclone config`.
+In der TOML stehen nur Aufträge. `repository`, `sync_target`, `rclone_remote`
+und `location` werden beim Laden aus rclone berechnet; `repository`/`target`
+eines Auftrags ergeben sich aus Ziel + `target_path`. Der Name des
+rclone-Remotes ist zugleich der Anzeigename – umbenennen mit `rclone config`.
 
-Alte Konfigurationen mit lokalen `[[target]]`-Einträgen werden einmalig
-migriert: Der Ordner wird als rclone-`alias`-Remote angelegt, der Eintrag
-verschwindet aus der TOML.
-
-Bestehende native restic-Repositories (z. B. `s3:…` oder `sftp:…`) bleiben
-unverändert am Auftrag und funktionieren weiter.
+Bestehende native restic-Repositories (z. B. `s3:…` oder `sftp:…`) bleiben am
+Auftrag und funktionieren weiter.
 
 ### Sicherungsaufträge mit restic
 
@@ -308,10 +302,10 @@ transfers = 4
 checkers = 8
 ```
 
-Altbestände mit `repository`/`password_file` direkt am Backup-Job werden beim
-Laden automatisch migriert: Aus `pcloud:backups/restic` wird das Ziel `pcloud`
-plus `target_path = "backups/restic"`. Das restic-Passwort bleibt am Auftrag.
-Alte Sync-Ziele werden genauso zu Ziel + Pfad. Die alten Felder bleiben lesbar.
+Ein Auftrag kann sein Repository auch direkt über `repository` und
+`password_file` benennen, statt ein Ziel zu verwenden. Native Repositories wie
+`rclone:pcloud:…`, `s3:…` oder `sftp:…` nutzen diese Form; der Auftrag läuft
+dann gegen dieses feste Repository.
 
 Mehrere `[[restic]]`- und `[[sync]]`-Blöcke sind erlaubt – jeder Job bekommt
 eigenes Log und eigene Kennung. Ein Restic-Job darf mehrere `paths` haben; sie
