@@ -263,7 +263,15 @@ pub struct SyncJob {
 #[serde(default)]
 pub struct Config {
     pub settings: Settings,
-    #[serde(rename = "target", alias = "vault")]
+    /// Ziele werden ausschließlich aus rclone gelesen und nicht in die TOML
+    /// geschrieben. Nur lokale Ziele ohne rclone-Remote bleiben als Rückfall
+    /// erhalten.
+    #[serde(
+        rename = "target",
+        alias = "vault",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub vaults: Vec<Vault>,
     #[serde(rename = "restic")]
     pub restic_jobs: Vec<ResticJob>,
@@ -472,23 +480,34 @@ pub fn load() -> Config {
     let path = config_path();
     if let Ok(text) = fs::read_to_string(&path) {
         if let Ok(cfg) = toml::from_str::<Config>(&text) {
-            let mut cfg = normalize(cfg);
-            crate::vault::sync_targets_in_place(&mut cfg);
-            return cfg;
+            return prepare(cfg);
         }
         eprintln!("Konfiguration unlesbar, nutze Vorgaben: {}", path.display());
     }
     let cfg = seed();
     let _ = save(&cfg);
-    let mut cfg = normalize(cfg);
-    crate::vault::sync_targets_in_place(&mut cfg);
-    cfg
+    prepare(cfg)
 }
 
-/// Konfiguration so aufbereiten, wie sie in der TOML landen soll: abgeleitete
-/// Felder werden entfernt, weil sie beim Laden neu berechnet werden.
-fn persisted(cfg: &Config) -> Config {
-    let mut cfg = normalize(cfg.clone());
+/// Ziele kommen ausschließlich aus rclone. Alte lokale Ziele werden vorher
+/// einmalig zu rclone-Alias-Remotes, danach werden Jobs gegen die Ziele
+/// aufgelöst.
+fn prepare(mut cfg: Config) -> Config {
+    crate::vault::prepare_targets(&mut cfg);
+    normalize(cfg)
+}
+
+/// Konfiguration so aufbereiten, wie sie in der TOML landen soll: Ziele und
+/// abgeleitete Felder werden entfernt, weil sie beim Laden neu berechnet
+/// werden.
+fn persisted(mut cfg: Config) -> Config {
+    // Ziele gehören zu rclone. Nur lokale Ziele, die noch nicht als Remote
+    // existieren, bleiben als Rückfall in der Datei.
+    cfg.vaults.retain(|v| {
+        v.rclone_remote.is_empty()
+            && v.storage == "local"
+            && !v.location.trim().is_empty()
+    });
     for v in &mut cfg.vaults {
         v.repository.clear();
         v.sync_target.clear();
@@ -508,8 +527,9 @@ fn persisted(cfg: &Config) -> Config {
 }
 
 pub fn save(cfg: &Config) -> Result<(), String> {
-    let cfg = persisted(cfg);
+    let cfg = normalize(cfg.clone());
     validate(&cfg)?;
+    let cfg = persisted(cfg);
     let dir = config_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Ordner {}: {}", dir.display(), e))?;
     let path = config_path();
@@ -582,6 +602,21 @@ fn normalize(mut cfg: Config) -> Config {
         }
         let repo = j.repository.trim().to_string();
         if repo.is_empty() {
+            continue;
+        }
+        // Nur Repositories, die über ein vorhandenes rclone-Remote laufen,
+        // werden zu einem Ziel. Native Repositories (s3:…, sftp:…, lokale
+        // Pfade) bleiben am Auftrag und werden weiterhin gespeichert.
+        let remote = repo
+            .strip_prefix("rclone:")
+            .unwrap_or(&repo)
+            .split(':')
+            .next()
+            .unwrap_or("");
+        if remote.is_empty()
+            || repo.starts_with('/')
+            || !cfg.vaults.iter().any(|v| v.id == remote)
+        {
             continue;
         }
         let existing = cfg
@@ -1212,7 +1247,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toml_omits_derived_target_fields() {
+    fn toml_omits_targets_and_derived_fields() {
         let mut cfg = Config::default();
         cfg.vaults.push(Vault {
             id: "pcloud".into(),
@@ -1237,11 +1272,48 @@ mod tests {
             ..Default::default()
         });
 
-        let text = toml::to_string_pretty(&persisted(&cfg)).unwrap();
+        let text = toml::to_string_pretty(&persisted(normalize(cfg))).unwrap();
+        assert!(!text.contains("[[target]]"), "{}", text);
         assert!(!text.contains("repository"), "{}", text);
         assert!(!text.contains("sync_target"), "{}", text);
         assert!(!text.contains("rclone_remote"), "{}", text);
-        assert!(text.contains("location = \"pcloud:\""), "{}", text);
+        assert!(!text.contains("location"), "{}", text);
+    }
+
+    #[test]
+    fn toml_keeps_unmigrated_local_target() {
+        let mut cfg = Config::default();
+        cfg.vaults.push(Vault {
+            id: "lokal".into(),
+            name: "lokal".into(),
+            enabled: true,
+            storage: "local".into(),
+            location: "/mnt/backup".into(),
+            ..Default::default()
+        });
+
+        let text = toml::to_string_pretty(&persisted(normalize(cfg))).unwrap();
+        assert!(text.contains("[[target]]"), "{}", text);
+        assert!(text.contains("location = \"/mnt/backup\""), "{}", text);
+    }
+
+    #[test]
+    fn native_repository_stays_on_job() {
+        let cfg: Config = toml::from_str(
+            r#"
+[[restic]]
+id = "archive"
+repository = "s3:bucket/restic"
+password_file = "/tmp/pass"
+paths = ["/tmp/data"]
+"#,
+        )
+        .unwrap();
+
+        let cfg = normalize(cfg);
+        assert!(cfg.vaults.is_empty());
+        assert!(cfg.restic_jobs[0].vaults.is_empty());
+        assert_eq!(cfg.restic_jobs[0].repository, "s3:bucket/restic");
     }
 
     #[test]

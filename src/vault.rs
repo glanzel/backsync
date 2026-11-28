@@ -144,6 +144,38 @@ fn non_empty(v: &str, label: &str) -> Result<(), String> {
 /// Konfiguration zurück.
 fn rclone_create(input: &VaultInput) -> Result<String, String> {
     let kind = input.storage.trim().to_lowercase();
+    let name = if input.remote.trim().is_empty() {
+        let remotes: Vec<String> = rclone_remotes_typed()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        unique_remote(&remotes, &input.name)
+    } else {
+        input.remote.trim().trim_end_matches(':').to_string()
+    };
+    non_empty(&name, "rclone-Name")?;
+    if kind == "local" || kind.is_empty() {
+        let path = absolute_path(&input.path);
+        non_empty(&path, "Speicherort")?;
+        let out = exec::run(
+            "rclone",
+            &[
+                "config",
+                "create",
+                name.as_str(),
+                "alias",
+                "remote",
+                path.as_str(),
+            ],
+            &[],
+            std::time::Duration::from_secs(30),
+        );
+        return if out.ok() {
+            Ok(name)
+        } else {
+            Err(out.stderr.trim().to_string())
+        };
+    }
     if kind == "pcloud" || kind == "rclone" {
         return Err(
             "pCloud und OAuth-Remotes bitte einmal mit „rclone config“ einrichten – danach \
@@ -154,12 +186,6 @@ fn rclone_create(input: &VaultInput) -> Result<String, String> {
     if !["s3", "sftp", "webdav", "b2"].contains(&kind.as_str()) {
         return Err(format!("Unbekannter rclone-Typ: {}", kind));
     }
-    let name = if input.remote.trim().is_empty() {
-        config::unit_id(&input.name)
-    } else {
-        input.remote.trim().trim_end_matches(':').to_string()
-    };
-    non_empty(&name, "rclone-Name")?;
     let mut args: Vec<String> = vec!["config".into(), "create".into(), name.clone(), kind.clone()];
     let mut pair = |k: &str, v: &str| {
         if !v.trim().is_empty() {
@@ -217,13 +243,20 @@ pub fn save(cfg: &Config, input: VaultInput) -> Result<(Config, String), String>
         cfg.vaults.iter().position(|v| v.id == input.id.trim())
     };
 
-    // Vorhandenes Ziel bearbeiten: rclone-Remotes werden in rclone verwaltet.
+    // Vorhandenes Ziel bearbeiten: rclone verwaltet die Verbindungsdaten.
     if let Some(i) = existing_idx {
         let old = cfg.vaults[i].clone();
         if !old.rclone_remote.is_empty() {
-            cfg.vaults[i].name = input.name.trim().to_string();
-            cfg.vaults[i].description = input.description.trim().to_string();
-            cfg.vaults[i].enabled = input.enabled;
+            // Nur lokale Alias-Ziele haben einen Pfad, den wir ändern dürfen.
+            if old.storage == "local" && !input.path.trim().is_empty() {
+                let path = absolute_path(&input.path);
+                let _ = exec::run(
+                    "rclone",
+                    &["config", "update", old.id.as_str(), "remote", path.as_str()],
+                    &[],
+                    std::time::Duration::from_secs(30),
+                );
+            }
             config::save(&cfg)?;
             return Ok((config::load(), old.id));
         }
@@ -243,50 +276,15 @@ pub fn save(cfg: &Config, input: VaultInput) -> Result<(Config, String), String>
         return Ok((config::load(), old.id));
     }
 
-    // Neues lokales Ziel.
+    // Neues lokales Ziel: als rclone-Alias-Remote anlegen.
     if input.storage == "local" || input.storage.is_empty() {
-        let path = config::expand(input.path.trim());
-        non_empty(&path, "Speicherort")?;
-        let id = unique_id(&cfg, &input.name);
-        cfg.vaults.push(Vault {
-            id: id.clone(),
-            name: input.name.trim().to_string(),
-            description: input.description.trim().to_string(),
-            enabled: input.enabled,
-            storage: "local".into(),
-            location: path.clone(),
-            repository: path.clone(),
-            sync_target: path.clone(),
-            password_file: String::new(),
-            rclone_remote: String::new(),
-            rclone_config: String::new(),
-            path,
-            bucket: String::new(),
-            endpoint: String::new(),
-            region: String::new(),
-            host: String::new(),
-            user: String::new(),
-            url: String::new(),
-            vendor: String::new(),
-            account: String::new(),
-            created_at: exec::now_iso(),
-        });
+        let name = rclone_create(&input)?;
         config::save(&cfg)?;
-        return Ok((config::load(), id));
+        return Ok((config::load(), name));
     }
 
     // Neues rclone-Remote direkt in die rclone-Konfiguration schreiben.
     let name = rclone_create(&input)?;
-    sync_targets_in_place(&mut cfg);
-    if let Some(t) = cfg
-        .vaults
-        .iter_mut()
-        .find(|t| t.rclone_remote == name || t.id == name)
-    {
-        t.name = input.name.trim().to_string();
-        t.description = input.description.trim().to_string();
-        t.enabled = input.enabled;
-    }
     config::save(&cfg)?;
     Ok((config::load(), name))
 }
@@ -299,14 +297,11 @@ pub fn remove(cfg: &Config, id: &str) -> Result<Config, String> {
     let removed = cfg.vaults.iter().find(|v| v.id == id).cloned();
     cfg.vaults.retain(|v| v.id != id);
     for job in &mut cfg.restic_jobs {
-        job.vaults.retain(|v| v != id);
-        if job.vaults.is_empty() {
-            if let Some(v) = &removed {
-                if job.repository == v.repository {
-                    job.repository.clear();
-                    job.password_file.clear();
-                    job.enabled = false;
-                }
+        if job.vaults.iter().any(|v| v == id) {
+            job.vaults.retain(|v| v != id);
+            if job.vaults.is_empty() {
+                job.repository.clear();
+                job.enabled = false;
             }
         }
     }
@@ -318,6 +313,17 @@ pub fn remove(cfg: &Config, id: &str) -> Result<Config, String> {
         }
     }
     config::save(&cfg)?;
+    // Lokale Alias-Ziele gehören uns und werden aus rclone entfernt.
+    if let Some(v) = &removed {
+        if v.storage == "local" && !v.rclone_remote.is_empty() {
+            let _ = exec::run(
+                "rclone",
+                &["config", "delete", v.rclone_remote.as_str()],
+                &[],
+                std::time::Duration::from_secs(30),
+            );
+        }
+    }
     // Nur Dateien löschen, die zu diesem Ziel gehören.
     let conf = rclone_config_path(id);
     if conf.exists() {
@@ -326,8 +332,9 @@ pub fn remove(cfg: &Config, id: &str) -> Result<Config, String> {
     Ok(config::load())
 }
 
-/// Liest die rclone-Remotes (Name + Backend-Typ) aus der rclone-Konfiguration.
-pub fn rclone_remotes_typed() -> Vec<(String, String)> {
+/// Liest die rclone-Remotes (Name, Backend-Typ, ggf. Alias-Pfad) aus der
+/// rclone-Konfiguration.
+pub fn rclone_remotes_detail() -> Vec<(String, String, String)> {
     let out = exec::run(
         "rclone",
         &["config", "dump"],
@@ -343,21 +350,181 @@ pub fn rclone_remotes_typed() -> Vec<(String, String)> {
                 .and_then(|t| t.as_str())
                 .unwrap_or("rclone")
                 .to_string();
-            list.push((name.clone(), kind));
+            let remote = val
+                .get("remote")
+                .and_then(|r| r.as_str())
+                .unwrap_or("")
+                .to_string();
+            list.push((name.clone(), kind, remote));
         }
     }
     list.sort_by(|a, b| a.0.cmp(&b.0));
     list
 }
 
+/// Liest die rclone-Remotes (Name + Backend-Typ) aus der rclone-Konfiguration.
+pub fn rclone_remotes_typed() -> Vec<(String, String)> {
+    rclone_remotes_detail()
+        .into_iter()
+        .map(|(name, kind, _)| (name, kind))
+        .collect()
+}
+
+fn absolute_path(p: &str) -> String {
+    let p = config::expand(p.trim());
+    if p.starts_with('/') || p.is_empty() {
+        p
+    } else {
+        config::home().join(p).to_string_lossy().into_owned()
+    }
+}
+
+fn unique_remote(existing: &[String], base: &str) -> String {
+    let base = {
+        let id = config::unit_id(base);
+        if id.is_empty() {
+            "lokal".to_string()
+        } else {
+            id
+        }
+    };
+    let mut name = base.clone();
+    let mut n = 2;
+    while existing.iter().any(|e| e == &name) {
+        name = format!("{}-{}", base, n);
+        n += 1;
+    }
+    name
+}
+
+/// Alte lokale Ziele (reine Ordnerpfade) einmalig in rclone-Alias-Remotes
+/// überführen. Damit liegen auch lokale Ziele ausschließlich in rclone.
+fn migrate_local_targets(cfg: &mut Config) {
+    let pending = cfg.vaults.iter().any(|v| {
+        v.rclone_remote.is_empty()
+            && !v.location.trim().is_empty()
+            && matches!(v.storage.as_str(), "" | "local" | "alias")
+    });
+    if !pending {
+        return;
+    }
+    let mut remotes = rclone_remotes_detail();
+    let mut map: Vec<(String, String)> = Vec::new();
+    for v in &cfg.vaults {
+        if !v.rclone_remote.is_empty() || v.location.trim().is_empty() {
+            continue;
+        }
+        if !matches!(v.storage.as_str(), "" | "local" | "alias") {
+            continue;
+        }
+        let path = absolute_path(&v.location);
+        // Bereits migriert? Dann vorhandenes Alias-Remote wiederverwenden,
+        // damit wiederholtes Laden keine Duplikate anlegt.
+        let existing = remotes.iter().find(|(_, kind, remote)| {
+            kind == "alias" && !remote.is_empty() && absolute_path(remote) == path
+        });
+        let name = match existing {
+            Some((name, _, _)) => name.clone(),
+            None => {
+                let names: Vec<String> = remotes.iter().map(|(n, _, _)| n.clone()).collect();
+                let base = if v.id.trim().is_empty() {
+                    v.name.clone()
+                } else {
+                    v.id.clone()
+                };
+                let name = unique_remote(&names, &base);
+                let out = exec::run(
+                    "rclone",
+                    &[
+                        "config",
+                        "create",
+                        name.as_str(),
+                        "alias",
+                        "remote",
+                        path.as_str(),
+                    ],
+                    &[],
+                    std::time::Duration::from_secs(30),
+                );
+                if !out.ok() {
+                    continue;
+                }
+                remotes.push((name.clone(), "alias".into(), path.clone()));
+                name
+            }
+        };
+        map.push((v.id.clone(), name));
+    }
+    if map.is_empty() {
+        return;
+    }
+    for j in &mut cfg.restic_jobs {
+        for t in &mut j.vaults {
+            if let Some((_, new)) = map.iter().find(|(old, _)| old == t) {
+                *t = new.clone();
+            }
+        }
+    }
+    for j in &mut cfg.sync_jobs {
+        if let Some((_, new)) = map.iter().find(|(old, _)| old == &j.target_id) {
+            j.target_id = new.clone();
+        }
+    }
+    cfg.vaults
+        .retain(|v| !map.iter().any(|(old, _)| old == &v.id));
+}
+
+/// Ziele kommen ausschließlich aus rclone. Lokale Altziele werden vorher zu
+/// Alias-Remotes; fehlende Remotes bleiben als deaktivierte Platzhalter
+/// sichtbar, damit Aufträge nicht ins Leere zeigen.
+pub fn prepare_targets(cfg: &mut Config) {
+    migrate_local_targets(cfg);
+    sync_targets_in_place(cfg);
+    add_missing_placeholders(cfg);
+}
+
+fn add_missing_placeholders(cfg: &mut Config) {
+    let mut wanted: Vec<String> = Vec::new();
+    for j in &cfg.restic_jobs {
+        wanted.extend(j.vaults.iter().cloned());
+    }
+    for j in &cfg.sync_jobs {
+        if !j.target_id.trim().is_empty() {
+            wanted.push(j.target_id.clone());
+        }
+    }
+    for id in wanted {
+        if cfg.vaults.iter().any(|v| v.id == id) {
+            continue;
+        }
+        let location = format!("{}:", id);
+        cfg.vaults.push(Vault {
+            id: id.clone(),
+            name: id.clone(),
+            enabled: false,
+            storage: "rclone".into(),
+            location: location.clone(),
+            repository: format!("rclone:{}", location),
+            sync_target: location,
+            rclone_remote: id,
+            ..Default::default()
+        });
+    }
+}
+
 /// Ziele sind rclone-Remotes. Diese Funktion gleicht die Zielliste mit der
 /// rclone-Konfiguration ab: vorhandene Remotes werden übernommen, der
 /// Backend-Typ (pcloud, s3, sftp …) wird aktualisiert.
 pub fn sync_targets_in_place(cfg: &mut Config) {
-    let remotes = rclone_remotes_typed();
-    let names: Vec<String> = remotes.iter().map(|(n, _)| n.clone()).collect();
-    for (name, kind) in remotes {
+    let remotes = rclone_remotes_detail();
+    let names: Vec<String> = remotes.iter().map(|(n, _, _)| n.clone()).collect();
+    for (name, kind, remote) in remotes {
         let location = format!("{}:", name);
+        let storage = if kind == "alias" {
+            "local".to_string()
+        } else {
+            kind
+        };
         if let Some(t) = cfg
             .vaults
             .iter_mut()
@@ -368,12 +535,12 @@ pub fn sync_targets_in_place(cfg: &mut Config) {
                 t.name = name.clone();
             }
             t.rclone_remote = name.clone();
-            t.storage = kind;
+            t.storage = storage;
             t.location = location.clone();
             t.repository = format!("rclone:{}", location);
             t.sync_target = location.clone();
-            if t.path.is_empty() {
-                t.path = String::new();
+            if t.storage == "local" {
+                t.path = remote.clone();
             }
         } else {
             cfg.vaults.push(Vault {
@@ -381,14 +548,14 @@ pub fn sync_targets_in_place(cfg: &mut Config) {
                 name: name.clone(),
                 description: String::new(),
                 enabled: true,
-                storage: kind,
+                storage,
                 location: location.clone(),
                 repository: format!("rclone:{}", location),
                 sync_target: location.clone(),
                 password_file: String::new(),
                 rclone_remote: name.clone(),
                 rclone_config: String::new(),
-                path: String::new(),
+                path: remote,
                 bucket: String::new(),
                 endpoint: String::new(),
                 region: String::new(),

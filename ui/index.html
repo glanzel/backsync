@@ -548,6 +548,11 @@ function jobScheduleLabel(job) {
 
 /* ---------- Ziele ---------- */
 function targets() { return cfg?.target || []; }
+function targetAddr(v) {
+  if (!v) return "–";
+  if (v.storage === "local" && v.path) return v.path;
+  return v.location || v.repository || "–";
+}
 function targetById(id) { return targets().find(v => v.id === id); }
 function targetName(id) { return targetById(id)?.name || id || "–"; }
 function jobTargetIds(job) {
@@ -763,11 +768,11 @@ function targetCard(v) {
         </div>
       </div>
     </div>
-    <div class="vloc">${esc(v.location || v.repository || "–")}</div>
+    <div class="vloc">${esc(targetAddr(v))}</div>
     ${v.description ? `<div class="vmeta">${esc(v.description)}</div>` : ""}
     <div class="vacts">
       <button class="btn ghost sm" data-edit-target="${esc(v.id)}">Bearbeiten</button>
-      ${v.rclone_remote ? `<span class="hint mono" style="align-self:center">rclone config delete ${esc(v.rclone_remote)}</span>` : `<button class="btn danger sm" data-del-target="${esc(v.id)}">Löschen</button>`}
+      ${v.storage === "local" ? `<button class="btn danger sm" data-del-target="${esc(v.id)}">Löschen</button>` : `<span class="hint mono" style="align-self:center">rclone config delete ${esc(v.rclone_remote)}</span>`}
     </div>
   </div>`;
 }
@@ -972,17 +977,16 @@ function storageFields(d) {
 function targetFormHtml(d) {
   const editing = !!d.id;
   if (editing && d.remote) {
+    const local = d.storage === "local";
     return `
     <div class="modal-body">
-      <p class="subtitle">Dieses Ziel ist ein rclone-Remote. Adresse und Zugangsdaten werden von rclone verwaltet; hier lassen sich nur Anzeigename, Beschreibung und Aktivierung ändern.</p>
+      <p class="subtitle">Dieses Ziel ist ein rclone-Remote. ${local ? "Der Ordner ist als rclone-Alias hinterlegt." : "Adresse und Zugangsdaten werden von rclone verwaltet."}</p>
       <div class="fgrid">
-        <div class="field"><label>Zielname</label><input type="text" data-mf="name" value="${esc(d.name)}"></div>
         <div class="field"><label>rclone-Remote</label><input type="text" value="${esc(d.remote)}" readonly></div>
         <div class="field"><label>Backend</label><input type="text" value="${esc(d.storage)}" readonly></div>
       </div>
-      <div class="field"><label>Beschreibung (optional)</label><input type="text" data-mf="description" value="${esc(d.description)}"></div>
-      <div class="notice">Zugangsdaten ändern: <span class="mono">rclone config update ${esc(d.remote)}</span> bzw. <span class="mono">rclone config</span>. Danach „System durchsuchen“.</div>
-      <label class="check" style="margin-top:12px"><input type="checkbox" data-mf="enabled" ${d.enabled ? "checked" : ""}><span>aktiv</span></label>
+      ${local ? `<div class="field"><label>Ordner</label><input type="text" data-mf="path" value="${esc(d.path)}"></div>` : ""}
+      <div class="notice">Name und Beschreibung gehören zu rclone und stehen nicht in der TOML. Ändern mit <span class="mono">rclone config update ${esc(d.remote)}</span> bzw. <span class="mono">rclone config</span>.</div>
       <div class="result" id="modal-result"></div>
     </div>
     <div class="modal-foot">
@@ -1005,9 +1009,7 @@ function targetFormHtml(d) {
       </select></div>
     </div>
     ${storageFields(d)}
-    <div class="field"><label>Beschreibung (optional)</label><input type="text" data-mf="description" value="${esc(d.description)}"></div>
-    <div class="notice">Für pCloud & Co.: einmal <span class="mono">rclone config</span> ausführen – das Remote erscheint danach automatisch als Ziel. Ziele speichern kein restic-Passwort.</div>
-    <label class="check" style="margin-top:12px"><input type="checkbox" data-mf="enabled" ${d.enabled ? "checked" : ""}><span>aktiv</span></label>
+    <div class="notice">Für pCloud & Co.: einmal <span class="mono">rclone config</span> ausführen – das Remote erscheint danach automatisch als Ziel. Lokale Ordner werden als rclone-Alias angelegt. Ziele speichern kein restic-Passwort.</div>
     <div class="result" id="modal-result"></div>
   </div>
   <div class="modal-foot">
@@ -1050,7 +1052,7 @@ function scheduleHtml(d) {
 
 function jobFormHtml(d) {
   const sourceChips = d.paths.map((p, i) => `<span class="chip">${esc(p)}<button type="button" data-rm-source="${i}" title="Entfernen">×</button></span>`).join("");
-  const targetOpts = targets().filter(t => t.enabled !== false).map(t => `<option value="${esc(t.id)}" ${d.target_id === t.id ? "selected" : ""}>${esc(t.name || t.id)} – ${esc(t.location)}</option>`).join("");
+  const targetOpts = targets().filter(t => t.enabled !== false).map(t => `<option value="${esc(t.id)}" ${d.target_id === t.id ? "selected" : ""}>${esc(t.name || t.id)} – ${esc(targetAddr(t))}</option>`).join("");
   return `
   <div class="modal-body">
     <p class="subtitle">Ein Backup-Auftrag sichert eine oder mehrere Quellen in ein Ziel. Das restic-Passwort gehört zum Auftrag und verschlüsselt das Repository im Ziel.</p>
@@ -1313,7 +1315,7 @@ function syncJob(job, idx) {
         </div>
       </div>
       <div class="field"><label>Ziel</label>
-        ${targets().filter(t => t.enabled !== false).length ? `<select data-f="target_id">${targets().filter(t => t.enabled !== false).map(t => `<option value="${esc(t.id)}" ${(job.target_id || "") === t.id ? "selected" : ""}>${esc(t.name || t.id)} – ${esc(t.location)}</option>`).join("")}</select>` : '<div class="notice">Noch kein Ziel vorhanden – bitte zuerst „Ziel“ anlegen.</div>'}
+        ${targets().filter(t => t.enabled !== false).length ? `<select data-f="target_id">${targets().filter(t => t.enabled !== false).map(t => `<option value="${esc(t.id)}" ${(job.target_id || "") === t.id ? "selected" : ""}>${esc(t.name || t.id)} – ${esc(targetAddr(t))}</option>`).join("")}</select>` : '<div class="notice">Noch kein Ziel vorhanden – bitte zuerst „Ziel“ anlegen.</div>'}
         ${job.target ? `<div class="hint mono" style="margin-top:4px">${esc(job.target)}</div>` : ""}
       </div>
       <div class="field"><label>Pfad im Ziel</label><input type="text" data-f="target_path" value="${esc(job.target_path || "")}" placeholder="media"></div>
