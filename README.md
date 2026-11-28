@@ -89,27 +89,23 @@ backsync apply        # writes the cron block (or systemd timers)
 
 Targets live **exclusively in rclone**. Backsync reads the target list from the
 rclone configuration on every load (`rclone config dump`). New S3/SFTP/WebDAV/B2
-targets are created with `rclone config create`, local folders become rclone
-`alias` remotes, and pCloud & co. are set up once with `rclone config` and then
-show up automatically. Credentials stay in `~/.config/rclone/rclone.conf`.
+targets are created with `rclone config create`, local folders are stored as
+rclone `alias` remotes, and pCloud & co. are set up once with `rclone config`
+and then show up automatically. Credentials stay in
+`~/.config/rclone/rclone.conf`.
 
 For restic this becomes `repository = rclone:<remote>:<path>`, for sync
-`target = <remote>:<path>`. The same target list can be used by both job types –
-use different paths within a target for backups and syncs so that rclone does
+`target = <remote>:<path>`. The same target list is available to both job types
+– use different paths within a target for backups and syncs so that rclone does
 not mirror restic repository files.
 
-There is no `[[target]]` section in the TOML. The target list, including
-`repository`, `sync_target`, and `rclone_remote`, is derived from rclone on
-every load. The same applies to a job's resolved `repository`/`target`, which
-follow from target + `target_path`. Display name and description are not stored
-separately either – the rclone remote name is the display name; rename a remote
-with `rclone config`.
+The TOML holds jobs only. `repository`, `sync_target`, `rclone_remote`, and
+`location` are computed from rclone on load; a job's `repository`/`target`
+follow from target + `target_path`. The rclone remote name is also the display
+name – rename a remote with `rclone config`.
 
-Old configurations with local `[[target]]` entries are migrated once: the folder
-is created as an rclone `alias` remote and the entry disappears from the TOML.
-
-Existing native restic repositories (e.g. `s3:…` or `sftp:…`) keep working
-unchanged and stay on the job.
+Existing native restic repositories (e.g. `s3:…` or `sftp:…`) stay on the job
+and keep working.
 
 ### Backup jobs with restic
 
@@ -298,11 +294,10 @@ transfers = 4
 checkers = 8
 ```
 
-Older configurations with `repository`/`password_file` directly on the backup
-job are migrated automatically on load: `pcloud:backups/restic` becomes the
-target `pcloud` plus `target_path = "backups/restic"`. The restic password
-stays with the job. Old sync targets become target + path the same way. The
-old fields remain readable.
+A job can also name its repository directly with `repository` and
+`password_file` instead of using a target. Native repositories such as
+`rclone:pcloud:…`, `s3:…`, or `sftp:…` use this form; the job then runs against
+that fixed repository.
 
 Multiple `[[restic]]` and `[[sync]]` blocks are allowed – every job gets its own
 log and ID. A restic job may contain several `paths`; they end up in one
