@@ -88,27 +88,31 @@ backsync apply        # schreibt den cron-Block (oder systemd-Timer)
 
 ### Ziele (Speicherorte)
 
-Ziele sind rclone-Remotes. Die Zielliste wird bei jedem Laden aus der
-rclone-Konfiguration gelesen (`rclone config dump`); neue
-S3-/SFTP-/WebDAV-/B2-Ziele werden über `rclone config create` direkt in die
-rclone-Konfiguration geschrieben. pCloud & Co. richtest du einmal mit
+Ziele liegen **ausschließlich in rclone**. Die Zielliste wird bei jedem Laden
+aus der rclone-Konfiguration gelesen (`rclone config dump`). Neue
+S3-/SFTP-/WebDAV-/B2-Ziele werden über `rclone config create` angelegt, lokale
+Ordner werden zu rclone-`alias`-Remotes, und pCloud & Co. richtest du einmal mit
 `rclone config` ein – danach erscheinen sie automatisch als Ziel. Die
 Zugangsdaten bleiben in `~/.config/rclone/rclone.conf`.
 
 Für restic wird daraus `repository = rclone:<remote>:<pfad>`, für Sync
-`target = <remote>:<pfad>`. Lokale Ziele bleiben normale Pfade. Dadurch kann
-dieselbe Zielliste für beide Auftragsarten verwendet werden. Für Backup und
-Sync bitte unterschiedliche Pfade im Ziel verwenden, damit rclone keine
-restic-Repository-Dateien abgleicht.
+`target = <remote>:<pfad>`. Dadurch kann dieselbe Zielliste für beide
+Auftragsarten verwendet werden. Für Backup und Sync bitte unterschiedliche
+Pfade im Ziel verwenden, damit rclone keine restic-Repository-Dateien abgleicht.
 
-In der TOML stehen beim Ziel nur `id`, `name`, `enabled`, `storage` und
-`location`. Abgeleitete Werte wie `repository`, `sync_target` und
-`rclone_remote` werden beim Laden aus der rclone-Konfiguration berechnet und
-nicht zurückgeschrieben. Dasselbe gilt für `repository`/`target` eines
-Auftrags, die sich aus Ziel + `target_path` ergeben.
+Eine `[[target]]`-Sektion gibt es in der TOML nicht. Die Zielliste inklusive
+`repository`, `sync_target` und `rclone_remote` wird bei jedem Laden aus rclone
+abgeleitet. Dasselbe gilt für `repository`/`target` eines Auftrags, die sich aus
+Ziel + `target_path` ergeben. Auch Anzeigename und Beschreibung werden nicht
+separat gespeichert – der Name des rclone-Remotes ist der Anzeigename;
+umbenennen mit `rclone config`.
+
+Alte Konfigurationen mit lokalen `[[target]]`-Einträgen werden einmalig
+migriert: Der Ordner wird als rclone-`alias`-Remote angelegt, der Eintrag
+verschwindet aus der TOML.
 
 Bestehende native restic-Repositories (z. B. `s3:…` oder `sftp:…`) bleiben
-unverändert und funktionieren weiter.
+unverändert am Auftrag und funktionieren weiter.
 
 ### Sicherungsaufträge mit restic
 
@@ -267,18 +271,11 @@ watchdog_startup = "10min"
 disable_legacy = true      # alte systemd-Units beim Anwenden abschalten
 scheduler = "cron"         # cron (Standard) oder systemd
 
-[[target]]
-id = "pcloud"
-name = "pCloud"            # Anzeigename
-enabled = true
-storage = "pcloud"         # Backend-Typ aus rclone
-location = "pcloud:"       # rclone-Remote
-
 [[restic]]
 id = "dokumente"
 name = "Dokumente & Code"
 enabled = true
-targets = ["pcloud"]       # Ziel = rclone-Remote
+targets = ["pcloud"]       # vorhandenes rclone-Remote
 target_path = "backups/restic"
 password_file = "/home/glanzel/.config/backsync/secrets/restic-dokumente.pass"
 paths = ["/home/glanzel/dok", "/var/code"]
@@ -316,10 +313,10 @@ Laden automatisch migriert: Aus `pcloud:backups/restic` wird das Ziel `pcloud`
 plus `target_path = "backups/restic"`. Das restic-Passwort bleibt am Auftrag.
 Alte Sync-Ziele werden genauso zu Ziel + Pfad. Die alten Felder bleiben lesbar.
 
-Mehrere `[[target]]`, `[[restic]]`- und `[[sync]]`-Blöcke sind erlaubt – jeder
-Job bekommt eigenes Log und eigene Kennung. Ein Restic-Job darf mehrere
-`paths` haben; sie landen gemeinsam in einem Snapshot. Wer getrennte Einträge
-und getrennte Snapshot-Verläufe möchte, legt dafür zwei Jobs an.
+Mehrere `[[restic]]`- und `[[sync]]`-Blöcke sind erlaubt – jeder Job bekommt
+eigenes Log und eigene Kennung. Ein Restic-Job darf mehrere `paths` haben; sie
+landen gemeinsam in einem Snapshot. Wer getrennte Einträge und getrennte
+Snapshot-Verläufe möchte, legt dafür zwei Jobs an.
 
 ## Kommandozeile
 
