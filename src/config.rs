@@ -98,15 +98,20 @@ pub struct Vault {
     /// Anzeige-Pfad, z. B. /mnt/backup/restic oder pcloud:backups/restic
     pub location: String,
     /// Was restic als Repository bekommt (nur wenn das Ziel für Backups
-    /// verwendet wird). Das Passwort steht immer am Auftrag.
+    /// verwendet wird). Das Passwort steht immer am Auftrag. Wird aus
+    /// `storage`/`location` berechnet und nicht in die TOML geschrieben.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repository: String,
     /// Was rclone als Ziel bekommt, z. B. `pcloud:media`, `vault:pfad`
-    /// oder ein lokaler Pfad.
+    /// oder ein lokaler Pfad. Wird aus `repository`/`location` berechnet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sync_target: String,
     /// Nur zur Migration alter Tresore; wird nicht mehr geschrieben.
     #[serde(default, skip_serializing)]
     pub password_file: String,
     /// Name des von uns verwalteten rclone-Remotes (meist "vault").
+    /// Wird aus `repository` berechnet und nicht in die TOML geschrieben.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rclone_remote: String,
     /// Eigene rclone.conf dieses Ziels (leer = ~/.config/rclone/rclone.conf).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -177,6 +182,9 @@ pub struct ResticJob {
     pub id: String,
     pub name: String,
     pub enabled: bool,
+    /// Wird bei gesetztem `targets` aus Ziel + `target_path` berechnet und
+    /// dann nicht in die TOML geschrieben (Altformat ohne `targets` bleibt).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repository: String,
     pub password_file: String,
     pub cache_dir: String,
@@ -229,6 +237,9 @@ pub struct SyncJob {
     /// Unterpfad im Ziel, z. B. "media".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target_path: String,
+    /// Wird bei gesetztem `target_id` aus Ziel + `target_path` berechnet und
+    /// dann nicht in die TOML geschrieben (Altformat ohne `target_id` bleibt).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target: String,
     /// Laufzeit: rclone-Konfiguration des Ziels (nicht in TOML).
     #[serde(skip)]
@@ -474,8 +485,30 @@ pub fn load() -> Config {
     cfg
 }
 
+/// Konfiguration so aufbereiten, wie sie in der TOML landen soll: abgeleitete
+/// Felder werden entfernt, weil sie beim Laden neu berechnet werden.
+fn persisted(cfg: &Config) -> Config {
+    let mut cfg = normalize(cfg.clone());
+    for v in &mut cfg.vaults {
+        v.repository.clear();
+        v.sync_target.clear();
+        v.rclone_remote.clear();
+    }
+    for j in &mut cfg.restic_jobs {
+        if !j.vaults.is_empty() {
+            j.repository.clear();
+        }
+    }
+    for j in &mut cfg.sync_jobs {
+        if !j.target_id.is_empty() {
+            j.target.clear();
+        }
+    }
+    cfg
+}
+
 pub fn save(cfg: &Config) -> Result<(), String> {
-    let cfg = normalize(cfg.clone());
+    let cfg = persisted(cfg);
     validate(&cfg)?;
     let dir = config_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Ordner {}: {}", dir.display(), e))?;
@@ -522,6 +555,9 @@ fn normalize(mut cfg: Config) -> Config {
             if v.sync_target.is_empty() {
                 v.sync_target = v.location.clone();
             }
+        }
+        if v.rclone_remote.is_empty() {
+            v.rclone_remote = rclone_remote_name(&v.repository);
         }
     }
     for j in &mut cfg.restic_jobs {
@@ -1169,4 +1205,75 @@ pub fn vault_names(cfg: &Config, job: &ResticJob) -> Vec<String> {
                 .unwrap_or_else(|| id.clone())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_omits_derived_target_fields() {
+        let mut cfg = Config::default();
+        cfg.vaults.push(Vault {
+            id: "pcloud".into(),
+            name: "pCloud".into(),
+            enabled: true,
+            storage: "pcloud".into(),
+            location: "pcloud:".into(),
+            ..Default::default()
+        });
+        cfg.restic_jobs.push(ResticJob {
+            id: "documents".into(),
+            vaults: vec!["pcloud".into()],
+            target_path: "backups/restic".into(),
+            enabled: false,
+            ..Default::default()
+        });
+        cfg.sync_jobs.push(SyncJob {
+            id: "media".into(),
+            target_id: "pcloud".into(),
+            target_path: "media".into(),
+            enabled: false,
+            ..Default::default()
+        });
+
+        let text = toml::to_string_pretty(&persisted(&cfg)).unwrap();
+        assert!(!text.contains("repository"), "{}", text);
+        assert!(!text.contains("sync_target"), "{}", text);
+        assert!(!text.contains("rclone_remote"), "{}", text);
+        assert!(text.contains("location = \"pcloud:\""), "{}", text);
+    }
+
+    #[test]
+    fn load_recomputes_derived_target_fields() {
+        let cfg: Config = toml::from_str(
+            r#"
+[[target]]
+id = "pcloud"
+name = "pCloud"
+enabled = true
+storage = "pcloud"
+location = "pcloud:"
+
+[[restic]]
+id = "documents"
+targets = ["pcloud"]
+target_path = "backups/restic"
+
+[[sync]]
+id = "media"
+target_id = "pcloud"
+target_path = "media"
+"#,
+        )
+        .unwrap();
+
+        let cfg = normalize(cfg);
+        let v = &cfg.vaults[0];
+        assert_eq!(v.repository, "rclone:pcloud:");
+        assert_eq!(v.sync_target, "pcloud:");
+        assert_eq!(v.rclone_remote, "pcloud");
+        assert_eq!(cfg.restic_jobs[0].repository, "rclone:pcloud:backups/restic");
+        assert_eq!(cfg.sync_jobs[0].target, "pcloud:media");
+    }
 }

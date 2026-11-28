@@ -101,6 +101,12 @@ dieselbe Zielliste für beide Auftragsarten verwendet werden. Für Backup und
 Sync bitte unterschiedliche Pfade im Ziel verwenden, damit rclone keine
 restic-Repository-Dateien abgleicht.
 
+In der TOML stehen beim Ziel nur `id`, `name`, `enabled`, `storage` und
+`location`. Abgeleitete Werte wie `repository`, `sync_target` und
+`rclone_remote` werden beim Laden aus der rclone-Konfiguration berechnet und
+nicht zurückgeschrieben. Dasselbe gilt für `repository`/`target` eines
+Auftrags, die sich aus Ziel + `target_path` ergeben.
+
 Bestehende native restic-Repositories (z. B. `s3:…` oder `sftp:…`) bleiben
 unverändert und funktionieren weiter.
 
@@ -267,9 +273,6 @@ name = "pCloud"            # Anzeigename
 enabled = true
 storage = "pcloud"         # Backend-Typ aus rclone
 location = "pcloud:"       # rclone-Remote
-repository = "rclone:pcloud:"
-sync_target = "pcloud:"
-rclone_remote = "pcloud"
 
 [[restic]]
 id = "dokumente"

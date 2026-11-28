@@ -99,6 +99,12 @@ For restic this becomes `repository = rclone:<remote>:<path>`, for sync
 list can be used by both job types – use different paths within a target for
 backups and syncs so that rclone does not mirror restic repository files.
 
+The TOML only stores the target's `id`, `name`, `enabled`, `storage`, and
+`location`. Derived values such as `repository`, `sync_target`, and
+`rclone_remote` are calculated on load from the runtime rclone configuration and
+are not written back to the file. The same applies to a job's resolved
+`repository`/`target`, which follow from target + `target_path`.
+
 Existing native restic repositories (e.g. `s3:…` or `sftp:…`) keep working
 unchanged.
 
@@ -258,9 +264,6 @@ name = "pCloud"            # display name
 enabled = true
 storage = "pcloud"         # backend type from rclone
 location = "pcloud:"       # rclone remote
-repository = "rclone:pcloud:"
-sync_target = "pcloud:"
-rclone_remote = "pcloud"
 
 [[restic]]
 id = "documents"
