@@ -30,6 +30,7 @@ pub struct ResticStatus {
     pub name: String,
     pub enabled: bool,
     pub repository: String,
+    pub targets: Vec<String>,
     pub paths: Vec<String>,
     pub snapshot: Option<SnapshotInfo>,
     pub snapshots: u64,
@@ -306,12 +307,23 @@ pub fn collect(force: bool, network: bool) -> Status {
     for job in &cfg.sync_jobs {
         s.sync.push(sync_status(&cfg, job));
     }
-    s.watchdog = unit_info(
-        &config::watchdog_unit(&cfg),
-        &config::watchdog_timer(&cfg),
-        &config::log_path(&cfg, "watchdog", "main").to_string_lossy(),
-        3,
-    );
+    let watchdog_log = config::log_path(&cfg, "watchdog", "main");
+    s.watchdog = if cfg.settings.scheduler == "cron" {
+        cron_unit_info(
+            &cfg,
+            "watchdog",
+            "main",
+            &watchdog_log.to_string_lossy(),
+            crate::schedule::watchdog_cron(&cfg),
+        )
+    } else {
+        unit_info(
+            &config::watchdog_unit(&cfg),
+            &config::watchdog_timer(&cfg),
+            &watchdog_log.to_string_lossy(),
+            3,
+        )
+    };
 
     let mut remotes: Vec<String> = Vec::new();
     for job in &cfg.sync_jobs {
@@ -322,16 +334,27 @@ pub fn collect(force: bool, network: bool) -> Status {
         }
     }
     for job in &cfg.restic_jobs {
-        if let Some(r) = remote_of(&job.repository) {
-            let r = r.replace("rclone:", "");
-            let r = r.split('/').next().unwrap_or("").to_string();
-            let r = if r.contains(':') {
-                format!("{}:", r.split(':').next().unwrap_or(""))
-            } else {
-                r
-            };
-            if !r.is_empty() && !remotes.contains(&r) {
-                remotes.push(r);
+        let repos = if job.vaults.is_empty() {
+            vec![job.repository.clone()]
+        } else {
+            job.vaults
+                .iter()
+                .filter_map(|id| config::find_vault(&cfg, id))
+                .map(|v| v.repository.clone())
+                .collect()
+        };
+        for repo in repos {
+            if let Some(r) = remote_of(&repo) {
+                let r = r.replace("rclone:", "");
+                let r = r.split('/').next().unwrap_or("").to_string();
+                let r = if r.contains(':') {
+                    format!("{}:", r.split(':').next().unwrap_or(""))
+                } else {
+                    r
+                };
+                if !r.is_empty() && !remotes.contains(&r) {
+                    remotes.push(r);
+                }
             }
         }
     }
@@ -401,37 +424,133 @@ pub fn collect(force: bool, network: bool) -> Status {
     s
 }
 
-fn restic_status(cfg: &Config, job: &ResticJob, force: bool, network: bool) -> ResticStatus {
-    let key = format!("restic:{}", job.id);
-    let (data, fresh) = if network {
-        cached_keep_ttl(&key, force, SNAPSHOT_TTL, || {
-            // Ein Abruf liefert Anzahl und neuesten Snapshot zugleich.
-            runner::restic_snapshots(cfg, job, None).ok().map(|v| {
-                let mut arr: Vec<serde_json::Value> = v.as_array().cloned().unwrap_or_default();
-                arr.sort_by_key(|x| x["time"].as_str().unwrap_or("").to_string());
-                serde_json::Value::Array(arr)
-            })
-        })
-    } else {
-        (peek(&key), true)
-    };
-
-    let mut error = String::new();
-    let snapshot = match &data {
-        Some(v) => snapshot_of(v.clone()),
-        None => None,
-    };
-    if network && !fresh {
-        error = "Repository nicht erreichbar oder Passwort falsch".into();
+fn cron_unit_info(
+    cfg: &Config,
+    kind: &str,
+    id: &str,
+    log_path: &str,
+    cron: Option<String>,
+) -> UnitInfo {
+    let running = exec::is_running(&runner::job_key(kind, id));
+    let text = std::fs::read_to_string(log_path).unwrap_or_default();
+    let (failed, result) = last_result_from_log(&text);
+    let last = last_run_from_log(&text);
+    let next = cron
+        .map(|c| crate::schedule::describe(&c))
+        .unwrap_or_else(|| "–".into());
+    let _ = cfg;
+    UnitInfo {
+        state: if running {
+            "running".into()
+        } else {
+            "cron".into()
+        },
+        result,
+        last,
+        next,
+        tail: exec::tail(std::path::Path::new(log_path), 5),
+        active: running,
+        failed: failed && !running,
     }
+}
+
+/// Letztes Ergebnis aus `=== … ende: Code N` bzw. Fehlerzeilen.
+fn last_result_from_log(text: &str) -> (bool, String) {
+    for line in text.lines().rev() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("=== ") {
+            if let Some(pos) = rest.find("ende: Code ") {
+                let code = rest[pos + "ende: Code ".len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if code == "0" {
+                    return (false, "success".into());
+                }
+                return (true, format!("failed ({})", code));
+            }
+        }
+        if t.contains("Fatal:") || t.contains("FEHLER") {
+            return (true, "failed".into());
+        }
+    }
+    (false, String::new())
+}
+
+fn restic_status(cfg: &Config, job: &ResticJob, force: bool, network: bool) -> ResticStatus {
+    let targets = config::resolved_restic_jobs(cfg, job);
+    let mut snapshot: Option<SnapshotInfo> = None;
+    let mut snapshots = 0u64;
+    let mut error = String::new();
+    let mut data_any = false;
+    for target in &targets {
+        let key = format!(
+            "restic:{}:{}",
+            target.id,
+            if target.vault_id.is_empty() {
+                target.repository.as_str()
+            } else {
+                target.vault_id.as_str()
+            }
+        );
+        let (data, fresh) = if network {
+            cached_keep_ttl(&key, force, SNAPSHOT_TTL, || {
+                // Ein Abruf liefert Anzahl und neuesten Snapshot zugleich.
+                runner::restic_snapshots(cfg, target, None).ok().map(|v| {
+                    let mut arr: Vec<serde_json::Value> = v.as_array().cloned().unwrap_or_default();
+                    arr.sort_by_key(|x| x["time"].as_str().unwrap_or("").to_string());
+                    serde_json::Value::Array(arr)
+                })
+            })
+        } else {
+            (peek(&key), true)
+        };
+        if let Some(v) = &data {
+            data_any = true;
+            snapshots += v.as_array().map(|a| a.len() as u64).unwrap_or(0);
+            if let Some(s) = snapshot_of(v.clone()) {
+                let newer = snapshot
+                    .as_ref()
+                    .map(|cur| s.time > cur.time)
+                    .unwrap_or(true);
+                if newer {
+                    snapshot = Some(s);
+                }
+            }
+        } else if network && !fresh && error.is_empty() {
+            error = if targets.len() == 1 {
+                "Repository nicht erreichbar oder Passwort falsch".into()
+            } else {
+                format!(
+                    "Tresor {} nicht erreichbar oder Passwort falsch",
+                    target.repository
+                )
+            };
+        }
+    }
+    let _ = data_any;
 
     let log_path = config::log_path(cfg, "restic", &job.id);
-    let mut unit = unit_info(
-        &config::restic_unit(job),
-        &config::restic_timer(job),
-        &log_path.to_string_lossy(),
-        5,
-    );
+    let mut unit = if cfg.settings.scheduler == "cron" {
+        cron_unit_info(
+            cfg,
+            "restic",
+            &job.id,
+            &log_path.to_string_lossy(),
+            crate::schedule::job_cron(job),
+        )
+    } else {
+        let mut info = unit_info(
+            &config::restic_unit(job),
+            &config::restic_timer(job),
+            &log_path.to_string_lossy(),
+            5,
+        );
+        info.next = crate::schedule::job_cron(job)
+            .map(|c| crate::schedule::describe(&c))
+            .unwrap_or(info.next);
+        info
+    };
     // Läufe, die die Oberfläche ohne systemd startet, stehen in keiner Unit.
     if exec::is_running(&runner::job_key("restic", &job.id)) {
         unit.active = true;
@@ -463,16 +582,17 @@ fn restic_status(cfg: &Config, job: &ResticJob, force: bool, network: bool) -> R
             .unwrap_or_else(|| last_run_from_log(&log));
     }
 
-    let snapshots = data
-        .as_ref()
-        .and_then(|v| v.as_array().map(|a| a.len() as u64))
-        .unwrap_or(0);
-
+    let repository = if targets.len() == 1 {
+        targets[0].repository.clone()
+    } else {
+        format!("{} Tresore", targets.len())
+    };
     ResticStatus {
         id: job.id.clone(),
         name: job.name.clone(),
         enabled: job.enabled,
-        repository: job.repository.clone(),
+        repository,
+        targets: config::vault_names(cfg, job),
         paths: job.paths.clone(),
         snapshot,
         snapshots,
@@ -598,12 +718,26 @@ fn history_from_log(log: &str, name: &str, kind: &str) -> Vec<HistoryEntry> {
 
 fn sync_status(cfg: &Config, job: &SyncJob) -> SyncStatus {
     let log_path = config::log_path(cfg, "sync", &job.id);
-    let mut unit = unit_info(
-        &config::sync_unit(job),
-        &config::sync_timer(job),
-        &log_path.to_string_lossy(),
-        5,
-    );
+    let mut unit = if cfg.settings.scheduler == "cron" {
+        cron_unit_info(
+            cfg,
+            "sync",
+            &job.id,
+            &log_path.to_string_lossy(),
+            crate::schedule::sync_cron(job),
+        )
+    } else {
+        let mut info = unit_info(
+            &config::sync_unit(job),
+            &config::sync_timer(job),
+            &log_path.to_string_lossy(),
+            5,
+        );
+        info.next = crate::schedule::sync_cron(job)
+            .map(|c| crate::schedule::describe(&c))
+            .unwrap_or(info.next);
+        info
+    };
     if exec::is_running(&runner::job_key("sync", &job.id)) {
         unit.active = true;
         unit.state = "running".into();

@@ -1,5 +1,6 @@
 use crate::config::{self, Config};
 use crate::exec;
+use crate::schedule;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,7 +18,7 @@ fn write_unit(name: &str, content: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn bin_path() -> String {
+pub fn bin_path() -> String {
     std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| {
@@ -65,7 +66,12 @@ fn restic_timer(cfg: &Config, id: &str) -> String {
     ));
     s.push_str("[Timer]\n");
     s.push_str(&format!("OnStartupSec={}\n", job.startup));
-    s.push_str(&format!("OnUnitActiveSec={}\n", job.schedule));
+    let interval = if job.schedule_cron.is_empty() {
+        job.schedule.clone()
+    } else {
+        schedule::systemd_duration(&job.schedule_cron).unwrap_or_else(|| job.schedule.clone())
+    };
+    s.push_str(&format!("OnUnitActiveSec={}\n", interval));
     s.push_str("RandomizedDelaySec=5min\nAccuracySec=1min\n");
     s.push_str(&format!("Unit={}\n\n", config::restic_unit(job)));
     s.push_str("[Install]\nWantedBy=timers.target\n");
@@ -98,7 +104,12 @@ fn sync_timer(cfg: &Config, id: &str) -> String {
     s.push_str(&format!("Description=Zeitplan für Sync „{}“\n\n", job.name));
     s.push_str("[Timer]\n");
     s.push_str(&format!("OnStartupSec={}\n", job.startup));
-    s.push_str(&format!("OnUnitActiveSec={}\n", job.schedule));
+    let interval = if job.schedule_cron.is_empty() {
+        job.schedule.clone()
+    } else {
+        schedule::systemd_duration(&job.schedule_cron).unwrap_or_else(|| job.schedule.clone())
+    };
+    s.push_str(&format!("OnUnitActiveSec={}\n", interval));
     s.push_str("RandomizedDelaySec=10min\nAccuracySec=1min\n");
     s.push_str(&format!("Unit={}\n\n", config::sync_unit(job)));
     s.push_str("[Install]\nWantedBy=timers.target\n");
@@ -292,4 +303,38 @@ pub fn uninstall(cfg: &Config) -> Result<(), String> {
 
 pub fn is_installed(name: &str) -> bool {
     Path::new(&unit_path(name)).exists()
+}
+
+/// Alle Timer, die aus der aktuellen Konfiguration oder der Altinstallation
+/// stammen. Wird beim Umschalten auf cron abgeschaltet, damit nichts doppelt
+/// läuft.
+pub fn all_timer_names(cfg: &Config) -> Vec<String> {
+    let mut names = Vec::new();
+    for job in &cfg.restic_jobs {
+        names.push(config::restic_timer(job));
+    }
+    for job in &cfg.sync_jobs {
+        names.push(config::sync_timer(job));
+    }
+    names.push(config::watchdog_timer(cfg));
+    for name in LEGACY {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+pub fn disable_timers(cfg: &Config) -> Vec<String> {
+    let mut done = Vec::new();
+    for name in all_timer_names(cfg) {
+        let _ = exec::run(
+            "systemctl",
+            &["--user", "disable", "--now", &name],
+            &[],
+            std::time::Duration::from_secs(15),
+        );
+        done.push(name);
+    }
+    done
 }
