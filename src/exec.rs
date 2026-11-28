@@ -64,7 +64,7 @@ fn running_map() -> &'static Mutex<HashMap<String, i32>> {
 
 fn run_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(home).join(".local/state/backup-status/runs")
+    std::path::PathBuf::from(home).join(".local/state/backsync/runs")
 }
 
 fn pid_file(key: &str) -> std::path::PathBuf {
@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn cancel_stops_running_process_group() {
-        let dir = std::env::temp_dir().join(format!("backup-status-cancel-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("backsync-cancel-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let log = dir.join("test.log");
         let thread_log = log.clone();

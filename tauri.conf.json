@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Backup-Status",
-  "version": "0.1.0",
-  "identifier": "de.glanzel.backup-status",
+  "productName": "Backsync",
+  "version": "0.2.0",
+  "identifier": "de.glanzel.backsync",
   "build": {
     "frontendDist": "ui"
   },
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Backup-Status",
+        "title": "Backsync",
         "width": 1140,
         "height": 800,
         "minWidth": 880,

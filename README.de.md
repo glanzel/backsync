@@ -1,0 +1,390 @@
+# Backsync
+
+**Backsync** verwaltet **Backups mit [restic](https://restic.net/)** und
+**Syncs mit [rclone](https://rclone.org/)** – über ein Fenster oder rein über
+eine TOML-Konfigurationsdatei. Der Ablauf ist an Replicaro angelehnt: zuerst
+ein **Ziel** (Speicherort) anlegen, danach einen Backup- oder Sync-Auftrag
+darauf. Das Fenster übersetzt das in restic, rclone und cron – und liest
+vorhandene restic-/rclone-/cron-Konfigurationen wieder ein.
+
+*English version: [README.md](README.md)*
+
+## Was es kann (kurz)
+
+- **Ziele**: lokaler Ordner, vorhandenes rclone-Remote (z. B. pCloud), S3,
+  SFTP, WebDAV oder Backblaze B2. Ein Ziel enthält **kein restic-Passwort** und
+  kann von Backup- und Sync-Aufträgen verwendet werden.
+- **Sicherungsaufträge** mit restic: eine oder mehrere Quellen, ein Ziel, das
+  restic-Passwort, Aufbewahrung und Ausschlüsse
+- **Sync** mit rclone: `sync` (Ziel angleichen) oder `copy` (nichts löschen),
+  optional mit Sicherungsordner für gelöschte Dateien
+- **Wiederherstellen**: Snapshot und Ziel wählen, Dateien ansehen, einzeln
+  oder komplett zurückholen – inklusive Probelauf
+- **Verlauf**: eine Datei über alle Snapshots suchen und je Datei die passende
+  Version auswählen
+- **Prüfen und Aufräumen**: `restic check` (optional mit Datenprüfung),
+  `restic prune` und `restic init` für neue Repositories
+- **Zeitpläne als cron** (Standard) oder systemd-Timer; die Crontab wird
+  gelesen und der markierte `backsync`-Block verwaltet
+- **Import**: rclone-Remotes, fremde restic-/rclone-Cronzeilen und
+  systemd-Timer werden erkannt und können als deaktivierte Ziele/Aufträge
+  übernommen werden
+- Funktioniert vollständig **ohne Oberfläche** (`backsync run …`)
+
+## Download und Installation
+
+Fertige Pakete gibt es noch nicht, Backsync wird aus dem Quellcode gebaut.
+
+### 1. Voraussetzungen
+
+Rust (über [rustup](https://rustup.rs/)) und die GTK-/WebKit-Entwicklungspakete:
+
+```bash
+sudo apt install build-essential pkg-config \
+  libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev
+```
+
+Die Werkzeuge, die Backsync zur Laufzeit aufruft:
+
+```bash
+sudo apt install restic rclone cron zenity    # zenity nur für die Ordnerauswahl
+```
+
+### 2. Bauen und installieren
+
+```bash
+git clone https://github.com/glanzel/backsync.git
+cd backsync
+
+cargo build --release
+
+mkdir -p ~/.local/bin
+cp target/release/backsync ~/.local/bin/
+```
+
+`~/.local/bin` muss im `PATH` liegen. Das Binary ist eigenständig – außer dem
+Kopieren ist keine Installation nötig.
+
+### 3. Erster Start
+
+```bash
+backsync              # öffnet das Fenster
+backsync list         # oder direkt die CLI nutzen
+```
+
+Beim ersten Start schreibt Backsync seine Konfiguration nach
+`~/.config/backsync/config.toml`. Existiert eine ältere restic-Installation
+(`~/.config/restic/sources.txt`, ein `pcloud`-Remote, `~/media`), wird die
+Startkonfiguration daraus erzeugt; danach ist die TOML-Datei die einzige
+Quelle der Wahrheit.
+
+Damit Backups und Syncs nach Zeitplan laufen, einmalig den Zeitplan anwenden:
+
+```bash
+backsync apply        # schreibt den cron-Block (oder systemd-Timer)
+```
+
+## Was es kann (ausführlich)
+
+### Ziele (Speicherorte)
+
+Ziele sind rclone-Remotes. Die Zielliste wird bei jedem Laden aus der
+rclone-Konfiguration gelesen (`rclone config dump`); neue
+S3-/SFTP-/WebDAV-/B2-Ziele werden über `rclone config create` direkt in die
+rclone-Konfiguration geschrieben. pCloud & Co. richtest du einmal mit
+`rclone config` ein – danach erscheinen sie automatisch als Ziel. Die
+Zugangsdaten bleiben in `~/.config/rclone/rclone.conf`.
+
+Für restic wird daraus `repository = rclone:<remote>:<pfad>`, für Sync
+`target = <remote>:<pfad>`. Lokale Ziele bleiben normale Pfade. Dadurch kann
+dieselbe Zielliste für beide Auftragsarten verwendet werden. Für Backup und
+Sync bitte unterschiedliche Pfade im Ziel verwenden, damit rclone keine
+restic-Repository-Dateien abgleicht.
+
+Bestehende native restic-Repositories (z. B. `s3:…` oder `sftp:…`) bleiben
+unverändert und funktionieren weiter.
+
+### Sicherungsaufträge mit restic
+
+Jeder `[[restic]]`-Job beschreibt ein Backup: Quellen (mehrere Pfade landen
+gemeinsam in einem Snapshot), Ziel und Zielpfad, die restic-Passwortdatei,
+Ausschlüsse und die Aufbewahrung (`keep_last` oder
+`keep_daily`/`keep_weekly`/`keep_monthly`/`keep_yearly`). Backsync ruft
+`restic backup` mit den Pfaden und Flags (`one_file_system`,
+`exclude_caches`, Tags, Host) auf und danach `restic forget` mit der
+Aufbewahrungsregel. Bei mehreren `targets` wird derselbe Auftrag für jedes Ziel
+getrennt ausgeführt und meldet jedes Ergebnis separat.
+
+### Sync mit rclone
+
+Jeder `[[sync]]`-Job kopiert ein Verzeichnis auf einen Zielpfad.
+`mode = "sync"` gleicht das Ziel an die Quelle an (Löschungen werden
+übernommen), `mode = "copy"` fügt nur hinzu und aktualisiert, löscht aber nie.
+Mit gesetztem `backup_dir` wandern Dateien, die `sync` entfernen würde, in
+einen Ordner mit Zeitstempel, statt verloren zu gehen. Ausschlüsse, Anzahl der
+Transfers/Checker und zusätzliche rclone-Flags lassen sich pro Job setzen.
+
+### Wiederherstellen
+
+Job und Snapshot wählen und den Dateibaum durchsuchen – oder innerhalb des
+Snapshots nach Dateien suchen. Alles oder nur ausgewählte Pfade
+wiederherstellen, in einen beliebigen Zielordner, mit oder ohne Probelauf.
+Wiederherstellungen laufen im Hintergrund und melden ihren Fortschritt im Log.
+
+### Dateiverlauf
+
+Die Verlaufsansicht sucht einen Dateinamen oder ein Muster über **alle**
+Snapshots eines Jobs. Zu jedem Treffer werden die vorhandenen Versionen
+angezeigt, sodass sich die Datei aus dem richtigen Zeitpunkt zurückholen lässt
+– einzeln oder mehrere Dateien gesammelt.
+
+### Prüfen, Aufräumen, Anlegen
+
+- `check` prüft die Struktur des Repositories (`--read-data` liest zusätzlich
+  alle Daten neu)
+- `prune` entfernt nicht mehr referenzierte Daten nach der Aufbewahrung
+- `init` legt ein neues Repository mit den Einstellungen des Jobs an
+
+Alle drei sind in der Oberfläche und per CLI verfügbar.
+
+### Migration und Import
+
+rclone-Remotes erscheinen **immer automatisch** als Ziele – dafür ist keine
+Migration nötig. `backsync migrate` (oder **Migration** in der Oberfläche)
+übernimmt zusätzlich:
+
+- alte Ziel-/Repository-Pfade als `target_path` der Aufträge,
+- fremde restic-/rclone-Zeilen aus der Crontab und erkannte systemd-Zeitpläne
+  als deaktivierte Aufträge,
+- **native restic-Repositories** (`s3:…`, `sftp:…`, `b2:…`, `azure:…`, …) auf
+  rclone um: Die Migration **legt dafür ein rclone-Remote an**
+  (`restic-<job>`), mit `env_auth` für S3/B2/Azure/GCS/Swift bzw. Host/User
+  für SFTP. Danach wird mit `restic snapshots` geprüft, ob das Repository über
+  rclone lesbar ist. Wenn Zugangsdaten fehlen, bleibt der Auftrag native, das
+  Remote bleibt angelegt und die Migration meldet einen Hinweis. Lokale Pfade
+  bleiben lokal.
+
+Die Migration ist idempotent und schreibt nur Standard-Komponenten:
+restic-Repositories bleiben normale restic-Repositories, Ziele bleiben normale
+rclone-Remotes, Zeitpläne bleiben normale cron-Einträge. Es gibt keinen
+Lock-in – wenn Backsync später nicht mehr verwendet wird, funktionieren
+restic, rclone und cron unverändert weiter.
+
+### Wächter
+
+Der Wächter vergleicht den letzten erfolgreichen Lauf jedes Jobs mit den
+konfigurierten Grenzen (`max_restic_h`, `max_sync_h`). Ist ein Job zu alt,
+schreibt er eine Alarmdatei (`ALARM.txt` im State-Verzeichnis) und schickt eine
+Desktop-Benachrichtigung über `notify-send`. Er läuft als Teil des Zeitplans
+und braucht keinen dauerhaften Prozess.
+
+### Zeitpläne: cron oder systemd
+
+Standard ist **cron**. `backsync apply` schreibt einen markierten Block in die
+Benutzer-Crontab; eigene Zeilen bleiben unangetastet:
+
+```cron
+# >>> backsync >>>
+# backsync:restic:dokumente Dokumente & Code
+0 */12 * * * /home/u/.local/bin/backsync run restic dokumente >/dev/null 2>&1
+# backsync:sync:medien Musik & Medien
+0 */6 * * * /home/u/.local/bin/backsync run sync medien >/dev/null 2>&1
+# backsync:watchdog:main Wächter
+0 */1 * * * /home/u/.local/bin/backsync run watchdog >/dev/null 2>&1
+# <<< backsync <<<
+```
+
+Beim Umschalten auf cron werden die eigenen systemd-Timer und die alten
+`restic-backup`/`media-sync`/`backup-watchdog`-Timer abgeschaltet, damit nichts
+doppelt läuft. Umgekehrt entfernt `apply` mit `scheduler = "systemd"` den
+cron-Block und erzeugt wieder:
+
+```
+~/.config/systemd/user/backsync-restic-<id>.{service,timer}
+~/.config/systemd/user/backsync-sync-<id>.{service,timer}
+~/.config/systemd/user/backsync-watchdog.{service,timer}
+```
+
+Laufende Prozesse werden über PID-Dateien unter
+`~/.local/state/backsync/runs/` erkannt; so sieht die Oberfläche auch Läufe,
+die cron gestartet hat.
+
+Bei systemd werden die Cron-Zeitpläne als gültige Intervalle abgebildet
+(`1h`, `24h`, `7d` …). Für exakte Uhrzeiten ist cron der genauere Weg.
+
+### Oberfläche
+
+Sechs Bereiche: **Übersicht**, **Schützen**, **Sync**, **Wiederherstellen**,
+**Verlauf**, **Einstellungen** – mit Top-Navigation, Zeitleiste der letzten
+Läufe, Kennzahlen in der Kopfzeile und Filter-Reitern. Der Bereich
+**Schützen** trennt Sicherungsaufträge und Ziele; die Sync-Seite verwendet
+dieselbe Zielliste.
+
+- **Ziel**: Das sind die rclone-Remotes (z. B. `pcloud`). Sie werden aus der
+  rclone-Konfiguration gelesen. Neue S3/SFTP/WebDAV/B2-Remotes werden über
+  `rclone config create` dorthin geschrieben; pCloud & Co. einmal mit
+  `rclone config` einrichten. Lokale Ordner sind ebenfalls möglich. Ziele
+  speichern kein restic-Passwort.
+- **Sicherungsauftrag** anlegen: Quellen sammeln, Ziel und Pfad im Ziel wählen,
+  restic-Passwort setzen (neu oder vorhandene Passwortdatei), Zeitplan
+  (Vorgaben oder eigener Cron-Ausdruck) und Aufbewahrung festlegen.
+- **Sync-Auftrag**: Quelle, Ziel und Pfad im Ziel aus derselben Zielliste
+  wählen; kein restic-Passwort nötig.
+- **Migration**: rclone-Ziele, alte Pfade sowie fremde restic-/rclone-
+  Cronzeilen werden übernommen; importierte Aufträge sind zunächst deaktiviert.
+- Läufe per Hand starten und wieder abbrechen. Abbrechen stoppt bei
+  systemd-Timern `systemctl stop`, sonst die Prozessgruppe – auch bei Läufen,
+  die cron gestartet hat.
+- Wiederherstellen: Snapshot und Ziel wählen, im Snapshot browsen oder nach
+  Dateien suchen, Zielordner wählen, optional Probelauf.
+- Verlauf: Datei über alle Snapshots suchen, je Treffer eine Version wählen und
+  mehrere Dateien gesammelt wiederherstellen.
+- Einstellungen: Wächter-Schwellen, cron/systemd wählen, Zeitpläne anwenden,
+  Crontab einlesen, alte Units abschalten.
+
+Die Oberfläche liest und schreibt die Konfiguration. Wer die TOML direkt
+bearbeitet, bekommt dieselben Ergebnisse.
+
+## Konfiguration
+
+```
+~/.config/backsync/config.toml
+```
+
+```toml
+[settings]
+max_restic_h = 48          # Wächter: Alarm, wenn Backup älter
+max_sync_h = 18
+watchdog_enabled = true
+watchdog_schedule = "1h"
+watchdog_startup = "10min"
+disable_legacy = true      # alte systemd-Units beim Anwenden abschalten
+scheduler = "cron"         # cron (Standard) oder systemd
+
+[[target]]
+id = "pcloud"
+name = "pCloud"            # Anzeigename
+enabled = true
+storage = "pcloud"         # Backend-Typ aus rclone
+location = "pcloud:"       # rclone-Remote
+repository = "rclone:pcloud:"
+sync_target = "pcloud:"
+rclone_remote = "pcloud"
+
+[[restic]]
+id = "dokumente"
+name = "Dokumente & Code"
+enabled = true
+targets = ["pcloud"]       # Ziel = rclone-Remote
+target_path = "backups/restic"
+password_file = "/home/glanzel/.config/backsync/secrets/restic-dokumente.pass"
+paths = ["/home/glanzel/dok", "/var/code"]
+exclude_file = "/home/glanzel/.config/restic/exclude.txt"
+exclude = []
+keep_last = 10             # oder keep_daily/keep_weekly/keep_monthly/keep_yearly
+schedule = "12h"           # systemd-Rückfall
+schedule_cron = "0 */12 * * *"
+timeout = "12h"
+tags = ["scheduled"]
+host = "glanzen2"
+one_file_system = true
+exclude_caches = true
+
+[[sync]]
+id = "medien"
+name = "Musik & Medien"
+enabled = true
+source = "/home/glanzel/media"
+target_id = "pcloud"       # Ziel-Kennung
+target_path = "media"
+target = "pcloud:media"    # wird aus Ziel + Pfad berechnet
+mode = "sync"              # oder "copy"
+schedule = "6h"            # systemd-Rückfall
+schedule_cron = "0 */6 * * *"
+timeout = "24h"
+backup_dir = ".deleted/{timestamp}"
+exclude = [".deleted/**"]
+transfers = 4
+checkers = 8
+```
+
+Altbestände mit `repository`/`password_file` direkt am Backup-Job werden beim
+Laden automatisch migriert: Aus `pcloud:backups/restic` wird das Ziel `pcloud`
+plus `target_path = "backups/restic"`. Das restic-Passwort bleibt am Auftrag.
+Alte Sync-Ziele werden genauso zu Ziel + Pfad. Die alten Felder bleiben lesbar.
+
+Mehrere `[[target]]`, `[[restic]]`- und `[[sync]]`-Blöcke sind erlaubt – jeder
+Job bekommt eigenes Log und eigene Kennung. Ein Restic-Job darf mehrere
+`paths` haben; sie landen gemeinsam in einem Snapshot. Wer getrennte Einträge
+und getrennte Snapshot-Verläufe möchte, legt dafür zwei Jobs an.
+
+## Kommandozeile
+
+```
+backsync                                    # Oberfläche starten
+backsync list                               # konfigurierte Ziele und Jobs
+backsync config                             # vollständige Konfiguration als JSON
+backsync add-path dokumente ~/fotos         # Ordner hinzufügen (landet in der TOML)
+backsync run restic dokumente               # Backup jetzt
+backsync run sync medien                    # Sync jetzt
+backsync run watchdog                       # Wächter einmal prüfen
+backsync watchdog                           # dasselbe, kurze Form
+backsync apply                              # cron-Block schreiben (oder systemd-Timer)
+backsync cron-print                         # geplante cron-Zeilen als JSON
+backsync cron-read                          # Crontab als JSON lesen
+backsync cron-clear                         # backsync-Block aus der Crontab entfernen
+backsync scan                               # Kandidaten aus rclone/cron/systemd
+backsync import                             # Kandidaten übernehmen
+backsync migrate                            # alles importieren (rclone/cron/systemd)
+backsync disable-legacy                     # alte Units abschalten
+backsync status [--full]                    # Status als JSON
+backsync snapshots dokumente
+backsync ls dokumente latest /home/glanzel/dok
+backsync search dokumente latest rechnung.pdf
+backsync history dokumente 'Rechnung*'       # Verlauf über alle Snapshots
+backsync check dokumente [--read-data]      # Repository prüfen
+backsync prune dokumente                    # nicht benötigte Daten entfernen
+backsync init dokumente                     # Repository anlegen
+backsync restore dokumente latest ~/wiederhergestellt --include /home/glanzel/dok/Steuer
+```
+
+`run`, `restore`, `check`, `prune` und `init` schreiben nach
+`~/.local/state/backsync/logs/`. `status` ist das, was auch die Oberfläche
+nutzt; der Verlauf wird aus diesen Logs aufgebaut, bei einer übernommenen
+Altinstallation zusätzlich aus `~/.local/state/restic/backup.log` und
+`~/.local/state/media-sync/sync.log`.
+
+Mit `BACKSYNC_RESTIC` lässt sich ein restic-Binary angeben, das nicht im `PATH`
+liegt (die Einstellung `binary` in der TOML hat Vorrang).
+
+## systemd-Units
+
+`backsync apply` erzeugt mit `scheduler = "systemd"` pro aktivem Job:
+
+```
+~/.config/systemd/user/backsync-restic-<id>.{service,timer}
+~/.config/systemd/user/backsync-sync-<id>.{service,timer}
+~/.config/systemd/user/backsync-watchdog.{service,timer}
+```
+
+Timer werden aktiviert (`enable --now`), Dienste laufen als `oneshot` mit
+`Restart=on-failure`. Der Wächter schreibt den Alarm nach
+`~/.local/state/backsync/ALARM.txt` und schickt `notify-send`.
+
+## Aufbau
+
+| Datei | Zweck |
+|---|---|
+| `src/config.rs` | TOML laden/speichern, Ziele, Vorgaben, Validierung |
+| `src/vault.rs` | Ziele anlegen, rclone-Dateien, Import |
+| `src/schedule.rs` | Cron-Ausdrücke, Vorgaben und Beschriftungen |
+| `src/cron.rs` | Crontab-Block schreiben und wieder lesen |
+| `src/exec.rs` | Kommandos mit Timeout und Prozessgruppe, Logs, PID-Dateien |
+| `src/runner.rs` | restic/rclone aufrufen, Wächter, Restore |
+| `src/status.rs` | Status für Oberfläche und CLI (mit Cache) |
+| `src/units.rs` | systemd-Units aus der Konfiguration erzeugen |
+| `src/main.rs` | Tauri-Commands und CLI |
+| `ui/index.html` | Oberfläche (HTML/CSS/JS, kein Bundler) |
+
+Das Fenster startet unsichtbar und zeigt sich nach dem ersten Render;
+`WEBKIT_DISABLE_DMABUF_RENDERER=1` verhindert weiße Flächen auf NVIDIA/X11.
