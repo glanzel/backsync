@@ -62,12 +62,64 @@ fn running_map() -> &'static Mutex<HashMap<String, i32>> {
     RUNNING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn run_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join(".local/state/backup-status/runs")
+}
+
+fn pid_file(key: &str) -> std::path::PathBuf {
+    let safe: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    run_dir().join(format!("{}.pid", safe))
+}
+
+fn read_pid(key: &str) -> Option<i32> {
+    let text = fs::read_to_string(pid_file(key)).ok()?;
+    text.trim().parse::<i32>().ok().filter(|pid| *pid > 0)
+}
+
+fn pid_alive(pid: i32) -> bool {
+    std::path::Path::new(&format!("/proc/{}", pid)).exists()
+}
+
+fn write_pid(key: &str, pid: i32) -> bool {
+    let path = pid_file(key);
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Some(old) = read_pid(key) {
+        if pid_alive(old) {
+            return false;
+        }
+        let _ = fs::remove_file(&path);
+    }
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .and_then(|mut f| writeln!(f, "{}", pid))
+        .is_ok()
+}
+
+fn clear_pid(key: &str) {
+    let _ = fs::remove_file(pid_file(key));
+}
+
 struct RunningGuard(Option<String>);
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
         if let Some(key) = &self.0 {
             unregister_running(key);
+            clear_pid(key);
         }
     }
 }
@@ -90,20 +142,40 @@ fn unregister_running(key: &str) {
 }
 
 pub fn is_running(key: &str) -> bool {
-    !key.is_empty()
-        && running_map()
-            .lock()
-            .map(|m| m.contains_key(key))
-            .unwrap_or(false)
+    if key.is_empty() {
+        return false;
+    }
+    if running_map()
+        .lock()
+        .map(|m| m.contains_key(key))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    // Läufe aus cron/systemd sind eigene Prozesse. Die PID-Datei macht sie
+    // auch für die Oberfläche sichtbar.
+    match read_pid(key) {
+        Some(pid) if pid_alive(pid) => true,
+        Some(_) => {
+            let _ = fs::remove_file(pid_file(key));
+            false
+        }
+        None => false,
+    }
 }
 
 /// Bricht eine laufende Prozessgruppe ab. Gibt `false` zurück, wenn unter
 /// diesem Schlüssel nichts läuft.
 pub fn cancel_running(key: &str) -> bool {
-    let pgid = running_map().lock().ok().and_then(|m| m.get(key).copied());
-    match pgid {
-        Some(pgid) => {
-            kill_group(pgid);
+    let pid = running_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(key).copied())
+        .or_else(|| read_pid(key).filter(|pid| pid_alive(*pid)));
+    match pid {
+        Some(pid) => {
+            kill_group(pid);
+            let _ = fs::remove_file(pid_file(key));
             // Kurz warten, damit die Anzeige nicht sofort wieder „läuft“ meldet.
             thread::sleep(Duration::from_millis(300));
             true
@@ -201,6 +273,14 @@ pub fn run_logged(
     if let Some(dir) = logfile.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Logordner {}: {}", dir.display(), e))?;
     }
+    if let Some(key) = cancel_key {
+        if let Some(pid) = read_pid(key) {
+            if pid_alive(pid) {
+                return Err(format!("{}: läuft bereits (PID {})", key, pid));
+            }
+            let _ = fs::remove_file(pid_file(key));
+        }
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -215,6 +295,12 @@ pub fn run_logged(
         .map_err(|e| format!("{}: {}", cmd, e))?;
     let pgid = child.id() as i32;
     if let Some(key) = cancel_key {
+        if !write_pid(key, pgid) {
+            kill_group(pgid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{}: läuft bereits", key));
+        }
         register_running(key, pgid);
     }
     let _running = cancel_key.map(|k| RunningGuard(Some(k.to_string())));
@@ -299,6 +385,17 @@ pub fn human(ts: &str) -> String {
         ts.into()
     } else {
         out.stdout.trim().into()
+    }
+}
+
+/// Hängt eine Zeile an eine Logdatei an (z. B. Ziel-Trenner bei mehreren
+/// Tresoren).
+pub fn append_log(path: &Path, text: &str) {
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "=== {} {}", now_iso(), text);
     }
 }
 

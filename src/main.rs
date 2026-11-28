@@ -1,10 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod cron;
 mod exec;
 mod runner;
+mod schedule;
 mod status;
 mod units;
+mod vault;
 
 use config::Config;
 use serde::Serialize;
@@ -70,10 +73,191 @@ async fn config_save(cfg: serde_json::Value) -> Result<serde_json::Value, String
 }
 
 #[tauri::command]
+async fn target_save(input: vault::VaultInput) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = config::load();
+        let (cfg, id) = vault::save(&cfg, input)?;
+        let mut v = serde_json::to_value(&cfg).unwrap_or_default();
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("saved_target".into(), serde_json::json!(id));
+        }
+        Ok(v)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn target_remove(id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = config::load();
+        let cfg = vault::remove(&cfg, &id)?;
+        Ok(serde_json::to_value(&cfg).unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rclone_remotes() -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(vault::rclone_remotes)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn system_scan() -> vault::ScanResult {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = config::load();
+        vault::scan(&cfg)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn system_import() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = config::load();
+        let (cfg, count) = vault::import_scan(&cfg)?;
+        let mut v = serde_json::to_value(&cfg).unwrap_or_default();
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("imported".into(), serde_json::json!(count));
+        }
+        Ok(v)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn migrate() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = config::load();
+        let (cfg, report) = vault::migrate(&cfg)?;
+        let mut v = serde_json::to_value(&cfg).unwrap_or_default();
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("migrated_targets".into(), serde_json::json!(report.targets));
+            obj.insert("migrated_jobs".into(), serde_json::json!(report.jobs));
+            obj.insert(
+                "migrated_native".into(),
+                serde_json::json!(report.converted),
+            );
+            obj.insert(
+                "migration_warnings".into(),
+                serde_json::json!(report.warnings),
+            );
+        }
+        Ok(v)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn job_save(
+    job: config::ResticJob,
+    password: Option<String>,
+    password_confirm: Option<String>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cfg = config::load();
+        let mut job = job;
+        job.id = job.id.trim().to_string();
+        if job.id.is_empty() {
+            let base = config::unit_id(&job.name);
+            let mut id = base.clone();
+            let mut n = 2;
+            while cfg.restic_jobs.iter().any(|j| j.id == id) {
+                id = format!("{}-{}", base, n);
+                n += 1;
+            }
+            job.id = id;
+        }
+        let existing_password = cfg
+            .restic_jobs
+            .iter()
+            .find(|j| j.id == job.id)
+            .map(|j| j.password_file.clone())
+            .unwrap_or_default();
+        if job.password_file.is_empty() {
+            job.password_file = existing_password;
+        }
+        let new_password = password.unwrap_or_default();
+        if !new_password.trim().is_empty() {
+            if let Some(confirm) = password_confirm {
+                if confirm != new_password {
+                    return Err("Die Passwörter stimmen nicht überein".into());
+                }
+            }
+            job.password_file = vault::write_job_password(&job.id, &new_password)?;
+        }
+        if job.password_file.trim().is_empty() {
+            return Err("restic-Passwort fehlt".into());
+        }
+        if let Some(cron) = schedule::normalize_cron(&job.schedule_cron) {
+            job.schedule =
+                schedule::systemd_duration(&cron).unwrap_or_else(|| job.schedule.clone());
+            job.schedule_cron = cron;
+        }
+        if let Some(existing) = cfg.restic_jobs.iter_mut().find(|j| j.id == job.id) {
+            *existing = job;
+        } else {
+            cfg.restic_jobs.push(job);
+        }
+        config::save(&cfg)?;
+        Ok(serde_json::to_value(config::load()).unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn job_remove(id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cfg = config::load();
+        cfg.restic_jobs.retain(|j| j.id != id);
+        config::save(&cfg)?;
+        Ok(serde_json::to_value(config::load()).unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cron_read() -> Result<cron::CronRead, String> {
+    tauri::async_runtime::spawn_blocking(cron::read)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cron_absorb() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let read = cron::read()?;
+        let mut cfg = config::load();
+        let count = cron::absorb(&mut cfg, &read);
+        config::save(&cfg)?;
+        let mut v = serde_json::to_value(config::load()).unwrap_or_default();
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("absorbed".into(), serde_json::json!(count));
+        }
+        Ok(v)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn apply_units() -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let cfg = config::load();
-        units::install(&cfg)
+        if cfg.settings.scheduler == "cron" {
+            cron::install(&cfg)
+        } else {
+            let _ = cron::remove();
+            units::install(&cfg)
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -290,12 +474,17 @@ async fn remove_path(job_id: String, path: String) -> Result<serde_json::Value, 
 }
 
 #[tauri::command]
-async fn snapshots(job_id: String, limit: Option<u32>) -> Result<Vec<serde_json::Value>, String> {
+async fn snapshots(
+    job_id: String,
+    limit: Option<u32>,
+    vault: Option<String>,
+) -> Result<Vec<serde_json::Value>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = config::load();
         let job = config::find_restic(&cfg, &job_id)
             .ok_or_else(|| format!("Restic-Job {} nicht gefunden", job_id))?;
-        let v = runner::restic_snapshots(&cfg, job, limit)?;
+        let job = config::resolved_restic_job(&cfg, job, vault.as_deref());
+        let v = runner::restic_snapshots(&cfg, &job, limit)?;
         let mut arr = v.as_array().cloned().unwrap_or_default();
         arr.sort_by_key(|x| x["time"].as_str().unwrap_or("").to_string());
         arr.reverse();
@@ -310,12 +499,14 @@ async fn snapshot_files(
     job_id: String,
     snapshot: String,
     dir: String,
+    vault: Option<String>,
 ) -> Result<Vec<serde_json::Value>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = config::load();
         let job = config::find_restic(&cfg, &job_id)
             .ok_or_else(|| format!("Restic-Job {} nicht gefunden", job_id))?;
-        runner::restic_ls(&cfg, job, &snapshot, &dir, false)
+        let job = config::resolved_restic_job(&cfg, job, vault.as_deref());
+        runner::restic_ls(&cfg, &job, &snapshot, &dir, false)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -326,36 +517,48 @@ async fn search_files(
     job_id: String,
     snapshot: String,
     pattern: String,
+    vault: Option<String>,
 ) -> Result<Vec<serde_json::Value>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = config::load();
         let job = config::find_restic(&cfg, &job_id)
             .ok_or_else(|| format!("Restic-Job {} nicht gefunden", job_id))?;
-        runner::restic_search(&cfg, job, &snapshot, &pattern)
+        let job = config::resolved_restic_job(&cfg, job, vault.as_deref());
+        runner::restic_search(&cfg, &job, &snapshot, &pattern)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn history(job_id: String, pattern: String) -> Result<Vec<serde_json::Value>, String> {
+async fn history(
+    job_id: String,
+    pattern: String,
+    vault: Option<String>,
+) -> Result<Vec<serde_json::Value>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = config::load();
         let job = config::find_restic(&cfg, &job_id)
             .ok_or_else(|| format!("Restic-Job {} nicht gefunden", job_id))?;
-        runner::restic_history(&cfg, job, &pattern)
+        let job = config::resolved_restic_job(&cfg, job, vault.as_deref());
+        runner::restic_history(&cfg, &job, &pattern)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn check_repo(job_id: String, read_data: bool) -> Result<RestoreResult, String> {
+async fn check_repo(
+    job_id: String,
+    read_data: bool,
+    vault: Option<String>,
+) -> Result<RestoreResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = config::load();
         let job = config::find_restic(&cfg, &job_id)
             .ok_or_else(|| format!("Restic-Job {} nicht gefunden", job_id))?;
-        let code = runner::restic_check(&cfg, job, read_data)?;
+        let job = config::resolved_restic_job(&cfg, job, vault.as_deref());
+        let code = runner::restic_check(&cfg, &job, read_data)?;
         let log = exec::tail(&config::log_path(&cfg, "check", &job.id), 12);
         Ok(RestoreResult {
             code,
@@ -368,12 +571,13 @@ async fn check_repo(job_id: String, read_data: bool) -> Result<RestoreResult, St
 }
 
 #[tauri::command]
-async fn prune_repo(job_id: String) -> Result<RestoreResult, String> {
+async fn prune_repo(job_id: String, vault: Option<String>) -> Result<RestoreResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = config::load();
         let job = config::find_restic(&cfg, &job_id)
             .ok_or_else(|| format!("Restic-Job {} nicht gefunden", job_id))?;
-        let code = runner::restic_prune(&cfg, job)?;
+        let job = config::resolved_restic_job(&cfg, job, vault.as_deref());
+        let code = runner::restic_prune(&cfg, &job)?;
         let log = exec::tail(&config::log_path(&cfg, "prune", &job.id), 12);
         Ok(RestoreResult {
             code,
@@ -386,12 +590,13 @@ async fn prune_repo(job_id: String) -> Result<RestoreResult, String> {
 }
 
 #[tauri::command]
-async fn init_repo(job_id: String) -> Result<RestoreResult, String> {
+async fn init_repo(job_id: String, vault: Option<String>) -> Result<RestoreResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = config::load();
         let job = config::find_restic(&cfg, &job_id)
             .ok_or_else(|| format!("Restic-Job {} nicht gefunden", job_id))?;
-        let code = runner::restic_init(&cfg, job)?;
+        let job = config::resolved_restic_job(&cfg, job, vault.as_deref());
+        let code = runner::restic_init(&cfg, &job)?;
         let log = exec::tail(&config::log_path(&cfg, "init", &job.id), 12);
         Ok(RestoreResult {
             code,
@@ -410,13 +615,15 @@ async fn restore(
     target: String,
     include: Option<String>,
     dry_run: bool,
+    vault: Option<String>,
 ) -> Result<RestoreResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = config::load();
         let job = config::find_restic(&cfg, &job_id)
             .ok_or_else(|| format!("Restic-Job {} nicht gefunden", job_id))?;
+        let job = config::resolved_restic_job(&cfg, job, vault.as_deref());
         let code =
-            runner::restic_restore(&cfg, job, &snapshot, &target, include.as_deref(), dry_run)?;
+            runner::restic_restore(&cfg, &job, &snapshot, &target, include.as_deref(), dry_run)?;
         let log = exec::tail(&config::log_path(&cfg, "restore", &job.id), 12);
         Ok(RestoreResult {
             code,
@@ -494,6 +701,16 @@ fn cli() -> Option<i32> {
         "list" => {
             let cfg = config::load();
             let mut lines = Vec::new();
+            for v in &cfg.vaults {
+                lines.push(format!(
+                    "target\t{}\t{}\t{}\t{}\t{}",
+                    v.id,
+                    if v.enabled { "an" } else { "aus" },
+                    v.name,
+                    v.storage,
+                    v.location
+                ));
+            }
             for j in &cfg.restic_jobs {
                 lines.push(format!(
                     "restic\t{}\t{}\t{}\t{}",
@@ -520,6 +737,10 @@ fn cli() -> Option<i32> {
             println!("{}", config::config_path().display());
             Some(0)
         }
+        "config" | "config-json" => {
+            print_json(&config::load());
+            Some(0)
+        }
         "run" => {
             let cfg = config::load();
             let kind = args.get(1).map(|s| s.as_str()).unwrap_or("");
@@ -544,9 +765,79 @@ fn cli() -> Option<i32> {
         }
         "apply" => {
             let cfg = config::load();
-            match units::install(&cfg) {
+            let result = if cfg.settings.scheduler == "cron" {
+                cron::install(&cfg)
+            } else {
+                let _ = cron::remove();
+                units::install(&cfg)
+            };
+            match result {
                 Ok(list) => {
                     println!("geschrieben: {}", list.join(", "));
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    Some(2)
+                }
+            }
+        }
+        "cron-read" => match cron::read() {
+            Ok(read) => {
+                print_json(&read);
+                Some(0)
+            }
+            Err(e) => {
+                eprintln!("{}", e);
+                Some(2)
+            }
+        },
+        "cron-clear" => match cron::remove() {
+            Ok(()) => Some(0),
+            Err(e) => {
+                eprintln!("{}", e);
+                Some(2)
+            }
+        },
+        "cron-print" => {
+            let cfg = config::load();
+            print_json(&cron::desired(&cfg));
+            Some(0)
+        }
+        "scan" => {
+            let cfg = config::load();
+            print_json(&vault::scan(&cfg));
+            Some(0)
+        }
+        "import" => {
+            let cfg = config::load();
+            match vault::import_scan(&cfg) {
+                Ok((_, n)) => {
+                    println!("übernommen: {}", n);
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    Some(2)
+                }
+            }
+        }
+        "migrate" => {
+            let cfg = config::load();
+            match vault::migrate(&cfg) {
+                Ok((_, report)) => {
+                    println!(
+                        "Migration: {} neue Ziele, {} neue Aufträge, {} native Repositories auf rclone umgestellt",
+                        report.targets, report.jobs, report.converted
+                    );
+                    for w in report.warnings {
+                        println!("Hinweis: {}", w);
+                    }
+                    println!(
+                        "Hinweis: Es werden nur Standard-restic-Repositories, rclone-Remotes \
+                         und cron-Einträge verwendet. restic, rclone und cron funktionieren \
+                         auch ohne backup-status weiter."
+                    );
                     Some(0)
                 }
                 Err(e) => {
@@ -751,11 +1042,18 @@ fn cli() -> Option<i32> {
                  Aufruf ohne Argumente startet die Oberfläche.\n\n\
                  Befehle:\n\
                    status [--full]              Status als JSON\n\
-                   list                         konfigurierte Jobs\n\
+                   list                         Tresore und Jobs\n\
+                   config                       Konfiguration als JSON\n\
                    add-path <job> <pfad>...     Ordner zum Backup hinzufügen\n\
                    run restic|sync|watchdog <id>\n\
                    watchdog                     Wächter einmal ausführen\n\
-                   apply                        systemd-Units schreiben/aktivieren\n\
+                   apply                        Zeitpläne (cron/systemd) schreiben\n\
+                   cron-print                   geplante cron-Zeilen als JSON\n\
+                   cron-read                    Crontab als JSON lesen\n\
+                   cron-clear                   backup-status-Block entfernen\n\
+                   scan                         Kandidaten aus rclone/cron/systemd\n\
+                   import                       Kandidaten übernehmen\n\
+                   migrate                      alles importieren (rclone/cron/systemd)\n\
                    disable-legacy               alte Units abschalten\n\
                    snapshots <job>              Snapshots als JSON\n\
                    ls <job> <snapshot> [pfad]   Dateien im Snapshot\n\
@@ -809,6 +1107,16 @@ fn run_ui() {
             config_get,
             config_path,
             config_save,
+            target_save,
+            target_remove,
+            rclone_remotes,
+            system_scan,
+            system_import,
+            migrate,
+            job_save,
+            job_remove,
+            cron_read,
+            cron_absorb,
             apply_units,
             remove_units,
             disable_legacy_units,

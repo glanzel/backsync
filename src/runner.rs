@@ -34,11 +34,17 @@ pub fn restic_env(_cfg: &Config, job: &ResticJob) -> Vec<(&'static str, String)>
     } else {
         config::expand(&job.cache_dir)
     };
-    vec![
+    let mut env = vec![
         ("RESTIC_REPOSITORY", config::expand(&job.repository)),
         ("RESTIC_PASSWORD_FILE", config::expand(&job.password_file)),
         ("RESTIC_CACHE_DIR", cache),
-    ]
+    ];
+    // Von uns verwaltete rclone-Remotes liegen in einer eigenen, nur für
+    // diesen Tresor gültigen Konfigurationsdatei.
+    if !job.rclone_config.is_empty() {
+        env.push(("RCLONE_CONFIG", config::expand(&job.rclone_config)));
+    }
+    env
 }
 
 fn parse_duration(s: &str, fallback: Duration) -> Duration {
@@ -125,6 +131,10 @@ pub fn restic_args_forget(job: &ResticJob) -> Vec<String> {
         a.push("--tag".into());
         a.push(t.clone());
     }
+    if let Some(v) = opt(job.keep_last) {
+        a.push("--keep-last".into());
+        a.push(v);
+    }
     if let Some(v) = opt(job.keep_daily) {
         a.push("--keep-daily".into());
         a.push(v);
@@ -206,6 +216,62 @@ pub fn network_ok(timeout: Duration) -> bool {
 }
 
 pub fn run_restic_job(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
+    let targets = config::resolved_restic_jobs(cfg, job);
+    if targets.is_empty() {
+        return Err(format!("{}: kein Tresor ausgewählt", job.name));
+    }
+    let log = config::log_path(cfg, "restic", &job.id);
+    if targets.len() > 1 {
+        exec::append_log(
+            &log,
+            &format!("Auftrag „{}“ für {} Tresore", job.name, targets.len()),
+        );
+    }
+    let mut first_error: Option<String> = None;
+    let mut last_code = 0;
+    for (idx, target) in targets.iter().enumerate() {
+        if targets.len() > 1 {
+            let vault_name = config::find_vault(cfg, &target.vault_id)
+                .map(|v| v.name.clone())
+                .unwrap_or_else(|| target.repository.clone());
+            exec::append_log(
+                &log,
+                &format!(
+                    "Tresor {}/{}: {} ({})",
+                    idx + 1,
+                    targets.len(),
+                    vault_name,
+                    target.repository
+                ),
+            );
+        }
+        match run_restic_target(cfg, target) {
+            Ok(0) => {}
+            Ok(code) => {
+                last_code = code;
+                first_error.get_or_insert_with(|| {
+                    format!(
+                        "Tresor {}: restic endete mit Code {}",
+                        target.repository, code
+                    )
+                });
+            }
+            Err(e) => {
+                last_code = 2;
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(e) = first_error {
+        if last_code == 0 {
+            last_code = 2;
+        }
+        let _ = e;
+    }
+    Ok(last_code)
+}
+
+fn run_restic_target(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
     let bin = restic_bin(cfg);
     let env = restic_env(cfg, job);
     let log = config::log_path(cfg, "restic", &job.id);
@@ -227,7 +293,8 @@ pub fn run_restic_job(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
     if code != 0 {
         return Ok(code);
     }
-    let has_policy = job.keep_daily.is_some()
+    let has_policy = job.keep_last.is_some()
+        || job.keep_daily.is_some()
         || job.keep_weekly.is_some()
         || job.keep_monthly.is_some()
         || job.keep_yearly.is_some();
@@ -236,15 +303,14 @@ pub fn run_restic_job(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
     }
     let forget = restic_args_forget(job);
     let forget_ref: Vec<&str> = forget.iter().map(|s| s.as_str()).collect();
-    let code = exec::run_logged(
+    exec::run_logged(
         &bin,
         &forget_ref,
         &env_refs,
         Duration::from_secs(3600),
         &log,
         Some(&key),
-    )?;
-    Ok(code)
+    )
 }
 
 pub fn run_sync_job(cfg: &Config, job: &SyncJob) -> Result<i32, String> {
@@ -260,10 +326,16 @@ pub fn run_sync_job(cfg: &Config, job: &SyncJob) -> Result<i32, String> {
         .collect::<String>();
     let args = sync_args(job, &stamp);
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let env = if job.rclone_config.is_empty() {
+        Vec::new()
+    } else {
+        vec![("RCLONE_CONFIG", config::expand(&job.rclone_config))]
+    };
+    let env_ref: Vec<(&str, String)> = env;
     exec::run_logged(
         "rclone",
         &args_ref,
-        &[],
+        &env_ref,
         sync_timeout(job),
         &log,
         Some(&key),
@@ -280,6 +352,31 @@ pub fn run_watchdog(cfg: &Config) -> Result<i32, String> {
         .unwrap_or(0);
 
     for job in cfg.restic_jobs.iter().filter(|j| j.enabled) {
+        if exec::is_running(&job_key("restic", &job.id)) {
+            continue;
+        }
+        if cfg.settings.scheduler == "cron" {
+            let log = config::log_path(cfg, "restic", &job.id);
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if let Some(code) = last_code(&text) {
+                if code != 0 {
+                    problems.push(format!(
+                        "{}: letzter Lauf fehlgeschlagen (Code {})",
+                        job.name, code
+                    ));
+                    continue;
+                }
+            }
+            match last_start(&text).and_then(|ts| age_hours(&ts, now)) {
+                Some(age) if age >= cfg.settings.max_restic_h => problems.push(format!(
+                    "{}: letzter Erfolg vor {} h (Grenze {} h)",
+                    job.name, age, cfg.settings.max_restic_h
+                )),
+                None => problems.push(format!("{}: noch kein Lauf im Log", job.name)),
+                _ => {}
+            }
+            continue;
+        }
         let unit = config::restic_unit(job);
         let state = prop(&unit, "ActiveState");
         let result = prop(&unit, "Result");
@@ -304,6 +401,31 @@ pub fn run_watchdog(cfg: &Config) -> Result<i32, String> {
     }
 
     for job in cfg.sync_jobs.iter().filter(|j| j.enabled) {
+        if exec::is_running(&job_key("sync", &job.id)) {
+            continue;
+        }
+        if cfg.settings.scheduler == "cron" {
+            let log = config::log_path(cfg, "sync", &job.id);
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if let Some(code) = last_code(&text) {
+                if code != 0 {
+                    problems.push(format!(
+                        "{}: letzter Lauf fehlgeschlagen (Code {})",
+                        job.name, code
+                    ));
+                    continue;
+                }
+            }
+            match last_start(&text).and_then(|ts| age_hours(&ts, now)) {
+                Some(age) if age >= cfg.settings.max_sync_h => problems.push(format!(
+                    "{}: letzter Erfolg vor {} h (Grenze {} h)",
+                    job.name, age, cfg.settings.max_sync_h
+                )),
+                None => problems.push(format!("{}: noch kein Lauf im Log", job.name)),
+                _ => {}
+            }
+            continue;
+        }
         let unit = config::sync_unit(job);
         let state = prop(&unit, "ActiveState");
         let result = prop(&unit, "Result");
@@ -382,6 +504,34 @@ fn prop(unit: &str, name: &str) -> String {
     .stdout
     .trim()
     .to_string()
+}
+
+fn last_start(log: &str) -> Option<String> {
+    for line in log.lines().rev() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("=== ") {
+            if rest.contains(" start:") {
+                return Some(rest.split_whitespace().next()?.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn last_code(log: &str) -> Option<i32> {
+    for line in log.lines().rev() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("=== ") {
+            if let Some(pos) = rest.find("ende: Code ") {
+                return rest[pos + "ende: Code ".len()..]
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok();
+            }
+        }
+    }
+    None
 }
 
 fn age_hours(ts: &str, now: u64) -> Option<u64> {

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -31,6 +31,16 @@ fn default_mode() -> String {
     "sync".into()
 }
 
+fn default_scheduler() -> String {
+    // Cron ist die gemeinsame, von außen lesbare Zeitplanung. Wer weiter
+    // systemd-Timer möchte, stellt das in den Einstellungen um.
+    "cron".into()
+}
+
+fn default_storage() -> String {
+    "local".into()
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -50,6 +60,8 @@ pub struct Settings {
     pub watchdog_unit: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub watchdog_timer: String,
+    #[serde(default = "default_scheduler")]
+    pub scheduler: String,
 }
 
 impl Default for Settings {
@@ -66,7 +78,96 @@ impl Default for Settings {
             alarm_file: String::new(),
             watchdog_unit: String::new(),
             watchdog_timer: String::new(),
+            scheduler: default_scheduler(),
         }
+    }
+}
+
+/// Ein Tresor ist ein restic-Repository plus der Weg dorthin (lokaler Pfad
+/// oder rclone-Remote). Passwörter und rclone-Zugangsdaten liegen bewusst
+/// nicht in der TOML, sondern in eigenen Dateien mit Modus 0600.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Vault {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    /// local | rclone | s3 | sftp | webdav | b2
+    pub storage: String,
+    /// Anzeige-Pfad, z. B. /mnt/backup/restic oder pcloud:backups/restic
+    pub location: String,
+    /// Was restic als Repository bekommt (nur wenn das Ziel für Backups
+    /// verwendet wird). Das Passwort steht immer am Auftrag.
+    pub repository: String,
+    /// Was rclone als Ziel bekommt, z. B. `pcloud:media`, `vault:pfad`
+    /// oder ein lokaler Pfad.
+    pub sync_target: String,
+    /// Nur zur Migration alter Tresore; wird nicht mehr geschrieben.
+    #[serde(default, skip_serializing)]
+    pub password_file: String,
+    /// Name des von uns verwalteten rclone-Remotes (meist "vault").
+    pub rclone_remote: String,
+    /// Eigene rclone.conf dieses Ziels (leer = ~/.config/rclone/rclone.conf).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rclone_config: String,
+    // Nicht-geheime Verbindungsdaten, damit der Assistent sie beim Bearbeiten
+    // wieder anzeigen kann. Passwörter stehen nur in rclone.conf.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bucket: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vendor: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account: String,
+    pub created_at: String,
+}
+
+impl Default for Vault {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            description: String::new(),
+            enabled: true,
+            storage: default_storage(),
+            location: String::new(),
+            repository: String::new(),
+            sync_target: String::new(),
+            password_file: String::new(),
+            rclone_remote: String::new(),
+            rclone_config: String::new(),
+            path: String::new(),
+            bucket: String::new(),
+            endpoint: String::new(),
+            region: String::new(),
+            host: String::new(),
+            user: String::new(),
+            url: String::new(),
+            vendor: String::new(),
+            account: String::new(),
+            created_at: String::new(),
+        }
+    }
+}
+
+impl Vault {
+    pub fn setup_defaults(mut self) -> Self {
+        if self.storage.is_empty() {
+            self.storage = default_storage();
+        }
+        self
     }
 }
 
@@ -82,19 +183,37 @@ pub struct ResticJob {
     pub paths: Vec<String>,
     pub exclude_file: String,
     pub exclude: Vec<String>,
+    pub keep_last: Option<u32>,
     pub keep_daily: Option<u32>,
     pub keep_weekly: Option<u32>,
     pub keep_monthly: Option<u32>,
     pub keep_yearly: Option<u32>,
+    /// Anzeige/Altformat (z. B. "12h"); für cron ist schedule_cron maßgeblich.
     pub schedule: String,
+    /// Cron-Ausdruck (5 Felder). Leer = aus schedule ableiten.
+    pub schedule_cron: String,
     pub startup: String,
     pub timeout: String,
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
     pub one_file_system: bool,
     pub exclude_caches: bool,
     pub unit: String,
     pub timer: String,
+    /// Ziele, in die dieser Auftrag schreibt. Leer = Altformat mit
+    /// repository/password_file direkt am Job.
+    #[serde(rename = "targets", alias = "vaults")]
+    pub vaults: Vec<String>,
+    /// Unterpfad im Ziel, z. B. "backups/restic".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_path: String,
+    /// Laufzeit: eigene rclone.conf des aufgelösten Tresors (nicht in TOML).
+    #[serde(skip)]
+    pub rclone_config: String,
+    /// Laufzeit: aufgelöste Kennung des Tresors (nicht in TOML).
+    #[serde(skip)]
+    pub vault_id: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -104,9 +223,20 @@ pub struct SyncJob {
     pub name: String,
     pub enabled: bool,
     pub source: String,
+    /// Ziel-Kennung aus [[target]]; leer = Altformat mit target direkt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_id: String,
+    /// Unterpfad im Ziel, z. B. "media".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_path: String,
     pub target: String,
+    /// Laufzeit: rclone-Konfiguration des Ziels (nicht in TOML).
+    #[serde(skip)]
+    pub rclone_config: String,
     pub mode: String,
     pub schedule: String,
+    /// Cron-Ausdruck (5 Felder). Leer = aus schedule ableiten.
+    pub schedule_cron: String,
     pub startup: String,
     pub timeout: String,
     pub backup_dir: String,
@@ -122,6 +252,8 @@ pub struct SyncJob {
 #[serde(default)]
 pub struct Config {
     pub settings: Settings,
+    #[serde(rename = "target", alias = "vault")]
+    pub vaults: Vec<Vault>,
     #[serde(rename = "restic")]
     pub restic_jobs: Vec<ResticJob>,
     #[serde(rename = "sync")]
@@ -329,13 +461,17 @@ pub fn load() -> Config {
     let path = config_path();
     if let Ok(text) = fs::read_to_string(&path) {
         if let Ok(cfg) = toml::from_str::<Config>(&text) {
-            return normalize(cfg);
+            let mut cfg = normalize(cfg);
+            crate::vault::sync_targets_in_place(&mut cfg);
+            return cfg;
         }
         eprintln!("Konfiguration unlesbar, nutze Vorgaben: {}", path.display());
     }
     let cfg = seed();
     let _ = save(&cfg);
-    normalize(cfg)
+    let mut cfg = normalize(cfg);
+    crate::vault::sync_targets_in_place(&mut cfg);
+    cfg
 }
 
 pub fn save(cfg: &Config) -> Result<(), String> {
@@ -355,6 +491,7 @@ pub fn save(cfg: &Config) -> Result<(), String> {
 }
 
 fn normalize(mut cfg: Config) -> Config {
+    cfg.vaults = cfg.vaults.into_iter().map(|v| v.setup_defaults()).collect();
     cfg.restic_jobs = cfg
         .restic_jobs
         .into_iter()
@@ -365,6 +502,28 @@ fn normalize(mut cfg: Config) -> Config {
         .into_iter()
         .map(|j| j.setup_defaults())
         .collect();
+    for v in &mut cfg.vaults {
+        v.id = unit_id(&v.id);
+        if v.name.trim().is_empty() {
+            v.name = v.id.clone();
+        }
+        if v.repository.is_empty() && !v.location.is_empty() {
+            v.repository = repository_for(&v.storage, &v.location);
+        }
+        if v.location.is_empty() && !v.repository.is_empty() {
+            v.location = location_from_repository(&v.repository);
+        }
+        if v.sync_target.is_empty() {
+            v.sync_target = v
+                .repository
+                .strip_prefix("rclone:")
+                .unwrap_or(&v.location)
+                .to_string();
+            if v.sync_target.is_empty() {
+                v.sync_target = v.location.clone();
+            }
+        }
+    }
     for j in &mut cfg.restic_jobs {
         j.id = j.id.trim().to_string();
         if j.name.trim().is_empty() {
@@ -377,17 +536,202 @@ fn normalize(mut cfg: Config) -> Config {
             j.name = j.id.clone();
         }
     }
+
+    // Altformat (repository/password_file direkt am Job) in einen echten
+    // Tresor überführen. So bekommen auch bestehende Installationen sofort
+    // die neue Tresor-Ansicht.
+    for j in &mut cfg.restic_jobs {
+        if !j.vaults.is_empty() {
+            continue;
+        }
+        let repo = j.repository.trim().to_string();
+        if repo.is_empty() {
+            continue;
+        }
+        let existing = cfg
+            .vaults
+            .iter()
+            .find(|v| {
+                v.repository == repo
+                    && (v.password_file == j.password_file || v.password_file.is_empty())
+            })
+            .map(|v| v.id.clone());
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let id = unique_vault_id(&cfg.vaults, &j.id);
+                cfg.vaults.push(Vault {
+                    id: id.clone(),
+                    name: if j.name.trim().is_empty() {
+                        j.id.clone()
+                    } else {
+                        j.name.clone()
+                    },
+                    description: String::new(),
+                    enabled: true,
+                    storage: detect_storage(&repo),
+                    location: location_from_repository(&repo),
+                    repository: repo.clone(),
+                    sync_target: String::new(),
+                    password_file: String::new(),
+                    rclone_remote: rclone_remote_name(&repo),
+                    rclone_config: String::new(),
+                    path: location_from_repository(&repo),
+                    bucket: String::new(),
+                    endpoint: String::new(),
+                    region: String::new(),
+                    host: String::new(),
+                    user: String::new(),
+                    url: String::new(),
+                    vendor: String::new(),
+                    account: String::new(),
+                    created_at: String::new(),
+                });
+                id
+            }
+        };
+        j.vaults = vec![id];
+    }
+
+    // Passwort aus einem alten Tresor an den Auftrag übernehmen. Neue
+    // Ziele speichern grundsätzlich kein restic-Passwort mehr.
+    for j in &mut cfg.restic_jobs {
+        let Some(tid) = j.vaults.first().cloned() else {
+            continue;
+        };
+        if let Some(t) = cfg.vaults.iter_mut().find(|t| t.id == tid) {
+            if j.password_file.is_empty() && !t.password_file.is_empty() {
+                j.password_file = t.password_file.clone();
+                t.password_file.clear();
+            }
+            if j.repository.is_empty() {
+                j.repository = t.repository.clone();
+            }
+        }
+    }
+    // Sync-Ziele aus dem Altformat in die gemeinsame Zielliste übernehmen.
+    for j in &mut cfg.sync_jobs {
+        if j.target_id.is_empty() && !j.target.trim().is_empty() {
+            let target = j.target.trim().to_string();
+            let existing = cfg
+                .vaults
+                .iter()
+                .find(|t| t.location == target)
+                .map(|t| t.id.clone());
+            let id = match existing {
+                Some(id) => id,
+                None => {
+                    let id = unique_vault_id(&cfg.vaults, &j.id);
+                    let remote = target.contains(':') && !target.starts_with('/');
+                    cfg.vaults.push(Vault {
+                        id: id.clone(),
+                        name: if j.name.trim().is_empty() {
+                            j.id.clone()
+                        } else {
+                            j.name.clone()
+                        },
+                        description: String::new(),
+                        enabled: true,
+                        storage: if remote {
+                            "rclone".into()
+                        } else {
+                            "local".into()
+                        },
+                        location: target.clone(),
+                        repository: if remote {
+                            format!("rclone:{}", target)
+                        } else {
+                            target.clone()
+                        },
+                        sync_target: target.clone(),
+                        password_file: String::new(),
+                        rclone_remote: if remote {
+                            target.split(':').next().unwrap_or("").to_string()
+                        } else {
+                            String::new()
+                        },
+                        rclone_config: String::new(),
+                        path: target.clone(),
+                        bucket: String::new(),
+                        endpoint: String::new(),
+                        region: String::new(),
+                        host: String::new(),
+                        user: String::new(),
+                        url: String::new(),
+                        vendor: String::new(),
+                        account: String::new(),
+                        created_at: String::new(),
+                    });
+                    id
+                }
+            };
+            j.target_id = id;
+        }
+        if !j.target_id.is_empty() {
+            if let Some((target, conf)) = cfg.vaults.iter().find(|t| t.id == j.target_id).map(|t| {
+                (
+                    target_sync_location(t, &j.target_path),
+                    t.rclone_config.clone(),
+                )
+            }) {
+                j.target = target;
+                j.rclone_config = conf;
+            }
+        }
+    }
+
+    migrate_target_ids(&mut cfg);
+
+    // Ziele, die eben erst aus einem Sync-Job entstanden sind, nachziehen.
+    for v in &mut cfg.vaults {
+        if v.sync_target.is_empty() {
+            v.sync_target = v
+                .repository
+                .strip_prefix("rclone:")
+                .unwrap_or(&v.location)
+                .to_string();
+        }
+    }
+    let repos: HashMap<String, String> = cfg
+        .vaults
+        .iter()
+        .map(|t| (t.id.clone(), t.repository.clone()))
+        .collect();
+    for j in &mut cfg.restic_jobs {
+        if let Some(tid) = j.vaults.first() {
+            if let Some(base) = repos.get(tid) {
+                if !base.is_empty() {
+                    j.repository = join_target(base, &j.target_path);
+                }
+            }
+        }
+    }
+
     if cfg.settings.watchdog_schedule.is_empty() {
         cfg.settings.watchdog_schedule = "1h".into();
     }
     if cfg.settings.watchdog_startup.is_empty() {
         cfg.settings.watchdog_startup = "10min".into();
     }
+    if cfg.settings.scheduler.is_empty() {
+        cfg.settings.scheduler = default_scheduler();
+    }
     cfg
 }
 
 fn validate(cfg: &Config) -> Result<(), String> {
     let mut ids = HashSet::new();
+    for v in &cfg.vaults {
+        if v.id.is_empty() {
+            return Err("Tresor ohne Kennung".into());
+        }
+        if !ids.insert(format!("vault:{}", v.id)) {
+            return Err(format!("Doppelte Tresor-Kennung: {}", v.id));
+        }
+        if v.enabled && v.location.trim().is_empty() && v.repository.trim().is_empty() {
+            return Err(format!("Ziel {}: Speicherort fehlt", v.name));
+        }
+    }
     for j in &cfg.restic_jobs {
         if j.id.is_empty() {
             return Err("Restic-Job ohne Kennung".into());
@@ -396,11 +740,19 @@ fn validate(cfg: &Config) -> Result<(), String> {
             return Err(format!("Doppelte Kennung: {}", j.id));
         }
         if j.enabled {
-            if j.repository.trim().is_empty() {
-                return Err(format!("{}: Repository fehlt", j.name));
+            if j.vaults.is_empty() {
+                if j.repository.trim().is_empty() {
+                    return Err(format!("{}: Repository fehlt", j.name));
+                }
+            } else {
+                for id in &j.vaults {
+                    if find_vault(cfg, id).is_none() {
+                        return Err(format!("{}: Ziel {} nicht gefunden", j.name, id));
+                    }
+                }
             }
             if j.password_file.trim().is_empty() {
-                return Err(format!("{}: Passwortdatei fehlt", j.name));
+                return Err(format!("{}: restic-Passwortdatei fehlt", j.name));
             }
             if j.paths.iter().all(|p| p.trim().is_empty()) {
                 return Err(format!("{}: keine Quellordner", j.name));
@@ -415,8 +767,14 @@ fn validate(cfg: &Config) -> Result<(), String> {
             return Err(format!("Doppelte Kennung: {}", j.id));
         }
         if j.enabled {
-            if j.source.trim().is_empty() || j.target.trim().is_empty() {
-                return Err(format!("{}: Quelle oder Ziel fehlt", j.name));
+            if j.source.trim().is_empty() {
+                return Err(format!("{}: Quelle fehlt", j.name));
+            }
+            if !j.target_id.is_empty() && find_vault(cfg, &j.target_id).is_none() {
+                return Err(format!("{}: Ziel {} nicht gefunden", j.name, j.target_id));
+            }
+            if j.target_id.is_empty() && j.target.trim().is_empty() {
+                return Err(format!("{}: Ziel fehlt", j.name));
             }
             if j.mode != "sync" && j.mode != "copy" {
                 return Err(format!("{}: Modus muss sync oder copy sein", j.name));
@@ -574,4 +932,241 @@ pub fn find_restic<'a>(cfg: &'a Config, id: &str) -> Option<&'a ResticJob> {
 
 pub fn find_sync<'a>(cfg: &'a Config, id: &str) -> Option<&'a SyncJob> {
     cfg.sync_jobs.iter().find(|j| j.id == id)
+}
+
+pub fn find_vault<'a>(cfg: &'a Config, id: &str) -> Option<&'a Vault> {
+    cfg.vaults.iter().find(|v| v.id == id)
+}
+
+pub fn detect_storage(repository: &str) -> String {
+    let r = repository.trim();
+    if r.starts_with("rclone:") {
+        let inner = r.trim_start_matches("rclone:");
+        let remote = inner.split(':').next().unwrap_or("");
+        return if remote == "vault" && !inner.contains(':') {
+            "local".into()
+        } else {
+            "rclone".into()
+        };
+    }
+    if r.starts_with("s3:") {
+        return "s3".into();
+    }
+    if r.starts_with("sftp:") {
+        return "sftp".into();
+    }
+    if r.starts_with("b2:") {
+        return "b2".into();
+    }
+    if r.starts_with("http://") || r.starts_with("https://") || r.starts_with("webdav:") {
+        return "webdav".into();
+    }
+    "local".into()
+}
+
+pub fn location_from_repository(repository: &str) -> String {
+    repository
+        .trim()
+        .strip_prefix("rclone:")
+        .unwrap_or(repository.trim())
+        .to_string()
+}
+
+pub fn rclone_remote_name(repository: &str) -> String {
+    let r = repository.trim().trim_start_matches("rclone:");
+    let name = r.split(':').next().unwrap_or("");
+    if r.contains(':') {
+        name.to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub fn repository_for(storage: &str, location: &str) -> String {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return String::new();
+    }
+    if storage == "local" {
+        return loc.to_string();
+    }
+    if loc.starts_with("rclone:") {
+        return loc.to_string();
+    }
+    if storage == "rclone" {
+        return format!("rclone:{}", loc);
+    }
+    if loc.contains(':') && !loc.starts_with('/') {
+        return format!("rclone:{}", loc);
+    }
+    format!("rclone:vault:{}", loc.trim_start_matches('/'))
+}
+
+/// Alte Ziele (ein Ziel = kompletter Repository-Pfad) auf das neue Modell
+/// bringen: Ziel = rclone-Remote bzw. lokaler Ordner, Unterpfad = Auftrag.
+fn migrate_target_ids(cfg: &mut Config) {
+    let old = cfg.vaults.clone();
+    let mut targets: Vec<Vault> = Vec::new();
+    let mut map: HashMap<String, (String, String)> = HashMap::new();
+    for t in &old {
+        let remote = if !t.rclone_remote.is_empty() {
+            t.rclone_remote.clone()
+        } else if t.location.contains(':') && !t.location.starts_with('/') {
+            t.location.split(':').next().unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
+        // Ziele mit eigener rclone.conf (Altbestand) bleiben unverändert.
+        if remote.is_empty() || !t.rclone_config.is_empty() {
+            targets.push(t.clone());
+            map.insert(t.id.clone(), (t.id.clone(), String::new()));
+            continue;
+        }
+        let prefix = format!("{}:", remote);
+        let sub = if let Some(rest) = t.location.strip_prefix(&prefix) {
+            rest.trim_start_matches('/').to_string()
+        } else {
+            t.path.trim_start_matches('/').to_string()
+        };
+        map.insert(t.id.clone(), (remote.clone(), sub));
+        if targets.iter().any(|x| x.id == remote) {
+            continue;
+        }
+        targets.push(Vault {
+            id: remote.clone(),
+            name: remote.clone(),
+            description: t.description.clone(),
+            enabled: true,
+            storage: t.storage.clone(),
+            location: prefix.clone(),
+            repository: format!("rclone:{}", prefix),
+            sync_target: prefix.clone(),
+            password_file: String::new(),
+            rclone_remote: remote.clone(),
+            rclone_config: String::new(),
+            path: String::new(),
+            bucket: String::new(),
+            endpoint: String::new(),
+            region: String::new(),
+            host: String::new(),
+            user: String::new(),
+            url: String::new(),
+            vendor: String::new(),
+            account: String::new(),
+            created_at: t.created_at.clone(),
+        });
+    }
+    cfg.vaults = targets;
+    for j in &mut cfg.restic_jobs {
+        let mut ids = Vec::new();
+        let mut sub = String::new();
+        for old_id in &j.vaults {
+            if let Some((id, path)) = map.get(old_id) {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+                if sub.is_empty() {
+                    sub = path.clone();
+                }
+            }
+        }
+        if !ids.is_empty() {
+            j.vaults = ids;
+            if j.target_path.is_empty() {
+                j.target_path = sub;
+            }
+        }
+    }
+    for j in &mut cfg.sync_jobs {
+        if let Some((id, path)) = map.get(&j.target_id).cloned() {
+            j.target_id = id;
+            if j.target_path.is_empty() {
+                j.target_path = path;
+            }
+        }
+    }
+}
+
+fn unique_vault_id(vaults: &[Vault], base: &str) -> String {
+    let base = {
+        let id = unit_id(base);
+        if id.is_empty() {
+            "tresor".to_string()
+        } else {
+            id
+        }
+    };
+    let mut id = base.clone();
+    let mut n = 2;
+    while vaults.iter().any(|v| v.id == id) {
+        id = format!("{}-{}", base, n);
+        n += 1;
+    }
+    id
+}
+
+/// Löst einen Job gegen seine Tresore auf. Bei mehreren Tresoren wird der
+/// Auftrag mehrfach ausgeführt, jeweils mit Repository und Passwort des
+/// jeweiligen Tresors.
+pub fn resolved_restic_jobs(cfg: &Config, job: &ResticJob) -> Vec<ResticJob> {
+    if job.vaults.is_empty() {
+        let mut j = job.clone();
+        j.vault_id = String::new();
+        j.rclone_config = String::new();
+        return vec![j];
+    }
+    job.vaults
+        .iter()
+        .map(|id| resolved_restic_job(cfg, job, Some(id)))
+        .collect()
+}
+
+pub fn resolved_restic_job(cfg: &Config, job: &ResticJob, vault_id: Option<&str>) -> ResticJob {
+    let id = vault_id
+        .map(|s| s.to_string())
+        .or_else(|| job.vaults.first().cloned())
+        .unwrap_or_default();
+    let mut j = job.clone();
+    j.vault_id = id.clone();
+    if let Some(v) = find_vault(cfg, &id) {
+        if !v.repository.is_empty() {
+            j.repository = join_target(&v.repository, &j.target_path);
+        }
+        j.rclone_config = v.rclone_config.clone();
+    }
+    j
+}
+
+fn join_target(base: &str, sub: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    let sub = sub.trim().trim_start_matches('/');
+    if sub.is_empty() {
+        return base.to_string();
+    }
+    if base.is_empty() {
+        return sub.to_string();
+    }
+    if base.ends_with(':') {
+        format!("{}{}", base, sub)
+    } else {
+        format!("{}/{}", base, sub)
+    }
+}
+
+pub fn target_sync_location(target: &Vault, sub: &str) -> String {
+    join_target(&target.sync_target, sub)
+}
+
+pub fn vault_names(cfg: &Config, job: &ResticJob) -> Vec<String> {
+    if job.vaults.is_empty() {
+        return vec![job.repository.clone()];
+    }
+    job.vaults
+        .iter()
+        .map(|id| {
+            find_vault(cfg, id)
+                .map(|v| v.name.clone())
+                .unwrap_or_else(|| id.clone())
+        })
+        .collect()
 }
