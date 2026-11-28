@@ -164,10 +164,12 @@ Oberfläche) übernimmt zusätzlich:
 - fremde restic-/rclone-Zeilen aus der Crontab und erkannte systemd-Zeitpläne
   als deaktivierte Aufträge,
 - **native restic-Repositories** (`s3:…`, `sftp:…`, `b2:…`, `azure:…`, …)
-  auf ein passendes rclone-Remote, sofern eines existiert. Vor dem Übernehmen
-  wird mit `restic snapshots` geprüft, ob das Repository über rclone lesbar
-  ist; sonst bleibt der Auftrag native und die Migration meldet einen Hinweis.
-  Lokale Pfade bleiben lokal.
+  auf rclone um: Die Migration **legt dafür ein rclone-Remote an**
+  (`restic-<job>`), mit `env_auth` für S3/B2/Azure/GCS/Swift bzw. Host/User
+  für SFTP. Danach wird mit `restic snapshots` geprüft, ob das Repository über
+  rclone lesbar ist. Wenn Zugangsdaten fehlen, bleibt der Auftrag native, das
+  Remote bleibt angelegt und die Migration meldet einen Hinweis. Lokale Pfade
+  bleiben lokal.
 
 Die Migration ist idempotent und schreibt nur Standard-Komponenten:
 

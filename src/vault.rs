@@ -409,51 +409,7 @@ pub fn sync_targets_in_place(cfg: &mut Config) {
     }
 }
 
-#[derive(Clone, Debug)]
-struct RemoteInfo {
-    name: String,
-    kind: String,
-    options: std::collections::HashMap<String, String>,
-}
-
-fn rclone_remote_infos() -> Vec<RemoteInfo> {
-    let out = exec::run(
-        "rclone",
-        &["config", "redacted"],
-        &[],
-        std::time::Duration::from_secs(15),
-    );
-    let mut list: Vec<RemoteInfo> = Vec::new();
-    let mut cur: Option<RemoteInfo> = None;
-    for line in out.stdout.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            if let Some(c) = cur.take() {
-                list.push(c);
-            }
-            cur = Some(RemoteInfo {
-                name: t[1..t.len() - 1].to_string(),
-                kind: String::new(),
-                options: Default::default(),
-            });
-        } else if let Some(c) = cur.as_mut() {
-            if let Some((k, v)) = t.split_once('=') {
-                let k = k.trim().to_string();
-                let v = v.trim().to_string();
-                if k == "type" {
-                    c.kind = v.clone();
-                }
-                c.options.insert(k, v);
-            }
-        }
-    }
-    if let Some(c) = cur {
-        list.push(c);
-    }
-    list
-}
-
-#[derive(Default, Debug, Clone)]
+#[derive(Clone, Debug, Default)]
 struct NativeRepo {
     kind: String,
     subpath: String,
@@ -527,46 +483,6 @@ fn parse_native_repo(repo: &str) -> Option<NativeRepo> {
         }
     }
     None
-}
-
-fn matching_remote<'a>(repos: &'a [RemoteInfo], native: &NativeRepo) -> Option<&'a RemoteInfo> {
-    let candidates: Vec<&RemoteInfo> = repos.iter().filter(|r| r.kind == native.kind).collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    let exact = candidates.iter().find(|r| {
-        let endpoint = r.options.get("endpoint").map(|s| s.as_str()).unwrap_or("");
-        let host = r.options.get("host").map(|s| s.as_str()).unwrap_or("");
-        let user = r.options.get("user").map(|s| s.as_str()).unwrap_or("");
-        (!native.endpoint.is_empty()
-            && (endpoint.contains(&native.endpoint) || native.endpoint.contains(endpoint)))
-            || (!native.host.is_empty() && (host == native.host || host.contains(&native.host)))
-            || (!native.user.is_empty() && user == native.user)
-    });
-    exact.copied().or_else(|| {
-        if candidates.len() == 1 {
-            Some(candidates[0])
-        } else {
-            None
-        }
-    })
-}
-
-fn native_subpath(remote: &RemoteInfo, native: &NativeRepo) -> String {
-    let mut path = native.subpath.clone();
-    let bucket_opt = remote
-        .options
-        .get("bucket")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    if !bucket_opt.is_empty() {
-        if path == bucket_opt {
-            path.clear();
-        } else if let Some(rest) = path.strip_prefix(&format!("{}/", bucket_opt)) {
-            path = rest.to_string();
-        }
-    }
-    path.trim_matches('/').to_string()
 }
 
 pub fn rclone_remotes() -> Vec<String> {
@@ -1068,8 +984,85 @@ pub fn import_scan(cfg: &Config) -> Result<(Config, usize), String> {
 /// Migration: rclone-Ziele übernehmen und vorhandene restic-/rclone-Jobs aus
 /// cron/systemd als deaktivierte Aufträge anlegen. Es wird nichts umgewandelt
 /// oder gelöscht – restic, rclone und cron bleiben eigenständig nutzbar.
+fn create_native_remote(old: &Vault, native: &NativeRepo) -> Result<String, String> {
+    let remotes = rclone_remotes();
+    let base = format!("restic-{}", config::unit_id(&old.id));
+    // Beim erneuten Lauf das zuvor angelegte Remote wiederverwenden.
+    if remotes.iter().any(|r| r.trim_end_matches(':') == base) {
+        return Ok(base);
+    }
+    let mut name = base.clone();
+    let mut n = 2;
+    while remotes.iter().any(|r| r.trim_end_matches(':') == name) {
+        name = format!("{}-{}", base, n);
+        n += 1;
+        if n > 100 {
+            return Err("kein freier rclone-Name gefunden".into());
+        }
+    }
+    let mut args: Vec<String> = vec!["config".into(), "create".into(), name.clone()];
+    match native.kind.as_str() {
+        "s3" => {
+            args.push("s3".into());
+            args.push("provider".into());
+            args.push(if native.endpoint.is_empty() {
+                "AWS".into()
+            } else {
+                "Other".into()
+            });
+            if !native.endpoint.is_empty() {
+                args.push("endpoint".into());
+                args.push(native.endpoint.clone());
+            }
+            args.push("env_auth".into());
+            args.push("true".into());
+        }
+        "sftp" => {
+            args.push("sftp".into());
+            args.push("host".into());
+            args.push(native.host.clone());
+            args.push("user".into());
+            args.push(native.user.clone());
+            args.push("port".into());
+            args.push("22".into());
+        }
+        "b2" => {
+            args.push("b2".into());
+            args.push("env_auth".into());
+            args.push("true".into());
+        }
+        "azureblob" => {
+            args.push("azureblob".into());
+            args.push("env_auth".into());
+            args.push("true".into());
+        }
+        "google cloud storage" => {
+            args.push("google cloud storage".into());
+            args.push("env_auth".into());
+            args.push("true".into());
+        }
+        "swift" => {
+            args.push("swift".into());
+            args.push("env_auth".into());
+            args.push("true".into());
+        }
+        other => {
+            return Err(format!(
+                "Backend {} wird nicht automatisch unterstützt",
+                other
+            ))
+        }
+    }
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = exec::run("rclone", &refs, &[], std::time::Duration::from_secs(120));
+    if out.ok() {
+        Ok(name)
+    } else {
+        Err(out.stderr.trim().to_string())
+    }
+}
+
 fn convert_native_targets(cfg: &mut Config, warnings: &mut Vec<String>) -> usize {
-    let repos = rclone_remote_infos();
     let mut converted = 0;
     let old_targets = cfg.vaults.clone();
     for old in old_targets {
@@ -1083,55 +1076,57 @@ fn convert_native_targets(cfg: &mut Config, warnings: &mut Vec<String>) -> usize
             ));
             continue;
         };
-        let Some(remote) = matching_remote(&repos, &native).cloned() else {
-            warnings.push(format!(
-                "{}: kein passendes rclone-Remote für {} gefunden. Bitte mit „rclone config“ anlegen; \
-                 der Auftrag bleibt vorerst native.",
-                old.name, old.repository
-            ));
-            continue;
-        };
-        let sub = native_subpath(&remote, &native);
-        let uses = cfg.restic_jobs.iter().any(|j| j.vaults.contains(&old.id));
-        if !uses {
+        if !cfg.restic_jobs.iter().any(|j| j.vaults.contains(&old.id)) {
             continue;
         }
+        let remote = match create_native_remote(&old, &native) {
+            Ok(name) => name,
+            Err(e) => {
+                warnings.push(format!(
+                    "{}: rclone-Remote für {} konnte nicht angelegt werden: {}",
+                    old.name, old.repository, e
+                ));
+                continue;
+            }
+        };
+        sync_targets_in_place(cfg);
+        let sub = native.subpath.trim_matches('/').to_string();
         let backup = cfg.clone();
         for j in &mut cfg.restic_jobs {
             if j.vaults.contains(&old.id) {
-                j.vaults = vec![remote.name.clone()];
+                j.vaults = vec![remote.clone()];
                 j.target_path = sub.clone();
             }
         }
         for j in &mut cfg.sync_jobs {
             if j.target_id == old.id {
-                j.target_id = remote.name.clone();
+                j.target_id = remote.clone();
                 j.target_path = sub.clone();
             }
-        }
-        if !cfg.restic_jobs.iter().any(|j| j.vaults.contains(&old.id))
-            && !cfg.sync_jobs.iter().any(|j| j.target_id == old.id)
-        {
-            cfg.vaults.retain(|t| t.id != old.id);
         }
         // Vor dem Übernehmen prüfen, ob restic das Repository über rclone sieht.
         let ok = cfg
             .restic_jobs
             .iter()
-            .find(|j| j.vaults.contains(&remote.name))
+            .find(|j| j.vaults.contains(&remote))
             .map(|j| {
-                let job = config::resolved_restic_job(cfg, j, Some(&remote.name));
+                let job = config::resolved_restic_job(cfg, j, Some(&remote));
                 runner::restic_snapshots(cfg, &job, Some(1)).is_ok()
             })
             .unwrap_or(true);
         if ok {
+            if !cfg.restic_jobs.iter().any(|j| j.vaults.contains(&old.id))
+                && !cfg.sync_jobs.iter().any(|j| j.target_id == old.id)
+            {
+                cfg.vaults.retain(|t| t.id != old.id);
+            }
             converted += 1;
         } else {
             *cfg = backup;
             warnings.push(format!(
-                "{}: Umstellung auf rclone:{} wäre möglich, aber restic konnte das Repository \
-                 nicht lesen. Bitte Zugangsdaten im rclone-Remote prüfen.",
-                old.name, remote.name
+                "rclone-Remote „{}“ wurde angelegt. restic konnte {} darüber noch nicht lesen – \
+                 bitte Zugangsdaten (z. B. AWS_*, B2_*, Azure-Env) prüfen und Migration erneut starten.",
+                remote, old.repository
             ));
         }
     }

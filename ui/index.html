@@ -1124,7 +1124,7 @@ function renderModal() {
     const s = scanResult || {};
     inner = `<div class="modal-head"><h3>Migration</h3><button class="icon-btn" data-close>✕</button></div>
       <div class="modal-body">
-        <p class="subtitle">Ziele werden immer automatisch aus rclone gelesen – dafür ist keine Migration nötig. Die Migration übernimmt nur vorhandene restic-/rclone-Aufträge aus cron/systemd und alte Pfade. Nichts wird umgewandelt oder gelöscht.</p>
+        <p class="subtitle">Ziele werden immer automatisch aus rclone gelesen – dafür ist keine Migration nötig. Die Migration übernimmt vorhandene restic-/rclone-Aufträge aus cron/systemd, alte Pfade und legt für native restic-Repositories (s3:, sftp:, b2:, …) passende rclone-Remotes an. Danach wird mit restic geprüft; bei fehlenden Zugangsdaten bleibt der Auftrag native und es gibt einen Hinweis.</p>
         <div class="notice"><b>Kein Lock-in:</b> backup-status legt nur normale restic-Repositories, rclone-Remotes und cron-Einträge an. Du kannst die App jederzeit löschen – restic, rclone und cron funktionieren unverändert weiter.</div>
         <div class="section-title" style="margin-top:18px">rclone-Ziele (automatisch, ohne Migration)</div>
         ${targets().map(v => `<div class="scanline">${esc(v.name)} · ${esc(v.location)} <span style="color:var(--dim)">(${esc(v.storage)})</span></div>`).join("") || '<div class="empty">Keine rclone-Remotes gefunden</div>'}
