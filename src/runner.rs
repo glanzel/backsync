@@ -11,7 +11,7 @@ pub fn restic_bin(cfg: &Config) -> String {
     if !cfg.settings.binary.is_empty() {
         return config::expand(&cfg.settings.binary);
     }
-    if let Ok(p) = std::env::var("BACKUP_STATUS_RESTIC") {
+    if let Ok(p) = std::env::var("BACKSYNC_RESTIC") {
         if !p.is_empty() {
             return p;
         }

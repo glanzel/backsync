@@ -1,8 +1,8 @@
 [package]
-name = "backup-status"
+name = "backsync"
 version = "0.2.0"
 edition = "2021"
-description = "Backup- und Sync-Verwaltung für restic und rclone – Konfiguration in Dateien, Oberfläche optional"
+description = "Backup and sync management for restic and rclone – file-based configuration, optional UI"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

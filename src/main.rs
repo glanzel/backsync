@@ -644,7 +644,7 @@ async fn open_path(path: String) -> Result<(), String> {
 
 fn focus_existing() -> bool {
     Command::new("wmctrl")
-        .args(["-a", "Backup-Status"])
+        .args(["-a", "Backsync"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -668,7 +668,7 @@ fn single_instance() -> Option<std::fs::File> {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            if pid != std::process::id() && comm == "backup-status" {
+            if pid != std::process::id() && comm == "backsync" {
                 return None;
             }
         }
@@ -836,7 +836,7 @@ fn cli() -> Option<i32> {
                     println!(
                         "Hinweis: Es werden nur Standard-restic-Repositories, rclone-Remotes \
                          und cron-Einträge verwendet. restic, rclone und cron funktionieren \
-                         auch ohne backup-status weiter."
+                         auch ohne backsync weiter."
                     );
                     Some(0)
                 }
@@ -857,7 +857,7 @@ fn cli() -> Option<i32> {
             }
         },
         "add-path" => {
-            // backup-status add-path <job> <pfad>...
+            // backsync add-path <job> <pfad>...
             let job = args.get(1).cloned().unwrap_or_default();
             let paths = args[2..].to_vec();
             match config::add_path(&job, &paths) {
@@ -889,7 +889,7 @@ fn cli() -> Option<i32> {
             }
         }
         "ls" => {
-            // backup-status ls <job> <snapshot> [pfad]
+            // backsync ls <job> <snapshot> [pfad]
             let cfg = config::load();
             let job = args.get(1).cloned().unwrap_or_default();
             let snap = args.get(2).cloned().unwrap_or_else(|| "latest".into());
@@ -912,7 +912,7 @@ fn cli() -> Option<i32> {
             }
         }
         "search" => {
-            // backup-status search <job> <snapshot> <muster>
+            // backsync search <job> <snapshot> <muster>
             let cfg = config::load();
             let job = args.get(1).cloned().unwrap_or_default();
             let snap = args.get(2).cloned().unwrap_or_else(|| "latest".into());
@@ -987,7 +987,7 @@ fn cli() -> Option<i32> {
             }
         }
         "history" => {
-            // backup-status history <job> <muster>
+            // backsync history <job> <muster>
             let cfg = config::load();
             let job = args.get(1).cloned().unwrap_or_default();
             let pat = args.get(2).cloned().unwrap_or_default();
@@ -1009,7 +1009,7 @@ fn cli() -> Option<i32> {
             }
         }
         "restore" => {
-            // backup-status restore <job> <snapshot> <ziel> [--include pfad] [--dry-run]
+            // backsync restore <job> <snapshot> <ziel> [--include pfad] [--dry-run]
             let cfg = config::load();
             let job = args.get(1).cloned().unwrap_or_default();
             let snap = args.get(2).cloned().unwrap_or_default();
@@ -1038,7 +1038,7 @@ fn cli() -> Option<i32> {
         }
         "-h" | "--help" | "help" => {
             println!(
-                "backup-status – Backup- und Sync-Verwaltung\n\n\
+                "backsync – Backup- und Sync-Verwaltung\n\n\
                  Aufruf ohne Argumente startet die Oberfläche.\n\n\
                  Befehle:\n\
                    status [--full]              Status als JSON\n\
@@ -1050,7 +1050,7 @@ fn cli() -> Option<i32> {
                    apply                        Zeitpläne (cron/systemd) schreiben\n\
                    cron-print                   geplante cron-Zeilen als JSON\n\
                    cron-read                    Crontab als JSON lesen\n\
-                   cron-clear                   backup-status-Block entfernen\n\
+                   cron-clear                   backsync-Block entfernen\n\
                    scan                         Kandidaten aus rclone/cron/systemd\n\
                    import                       Kandidaten übernehmen\n\
                    migrate                      alles importieren (rclone/cron/systemd)\n\

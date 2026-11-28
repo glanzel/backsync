@@ -310,10 +310,10 @@ pub fn hostname() -> String {
 pub fn config_dir() -> PathBuf {
     if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
         if !x.is_empty() {
-            return PathBuf::from(x).join("backup-status");
+            return PathBuf::from(x).join("backsync");
         }
     }
-    home().join(".config/backup-status")
+    home().join(".config/backsync")
 }
 
 pub fn config_path() -> PathBuf {
@@ -332,7 +332,7 @@ pub fn expand(p: &str) -> String {
 
 pub fn state_dir(cfg: &Config) -> PathBuf {
     if cfg.settings.state_dir.is_empty() {
-        home().join(".local/state/backup-status")
+        home().join(".local/state/backsync")
     } else {
         PathBuf::from(expand(&cfg.settings.state_dir))
     }
@@ -409,7 +409,7 @@ pub fn restic_unit(job: &ResticJob) -> String {
     if !job.unit.is_empty() {
         job.unit.clone()
     } else {
-        format!("backup-status-restic-{}.service", unit_id(&job.id))
+        format!("backsync-restic-{}.service", unit_id(&job.id))
     }
 }
 
@@ -419,7 +419,7 @@ pub fn restic_timer(job: &ResticJob) -> String {
     } else if !job.unit.is_empty() {
         job.unit.replace(".service", ".timer")
     } else {
-        format!("backup-status-restic-{}.timer", unit_id(&job.id))
+        format!("backsync-restic-{}.timer", unit_id(&job.id))
     }
 }
 
@@ -427,7 +427,7 @@ pub fn sync_unit(job: &SyncJob) -> String {
     if !job.unit.is_empty() {
         job.unit.clone()
     } else {
-        format!("backup-status-sync-{}.service", unit_id(&job.id))
+        format!("backsync-sync-{}.service", unit_id(&job.id))
     }
 }
 
@@ -437,13 +437,13 @@ pub fn sync_timer(job: &SyncJob) -> String {
     } else if !job.unit.is_empty() {
         job.unit.replace(".service", ".timer")
     } else {
-        format!("backup-status-sync-{}.timer", unit_id(&job.id))
+        format!("backsync-sync-{}.timer", unit_id(&job.id))
     }
 }
 
 pub fn watchdog_unit(cfg: &Config) -> String {
     if cfg.settings.watchdog_unit.is_empty() {
-        "backup-status-watchdog.service".into()
+        "backsync-watchdog.service".into()
     } else {
         cfg.settings.watchdog_unit.clone()
     }
@@ -451,7 +451,7 @@ pub fn watchdog_unit(cfg: &Config) -> String {
 
 pub fn watchdog_timer(cfg: &Config) -> String {
     if cfg.settings.watchdog_timer.is_empty() {
-        "backup-status-watchdog.timer".into()
+        "backsync-watchdog.timer".into()
     } else {
         cfg.settings.watchdog_timer.clone()
     }

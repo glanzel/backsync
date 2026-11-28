@@ -12,8 +12,8 @@ use serde::Serialize;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-pub const BEGIN: &str = "# >>> backup-status >>>";
-pub const END: &str = "# <<< backup-status <<<";
+pub const BEGIN: &str = "# >>> backsync >>>";
+pub const END: &str = "# <<< backsync <<<";
 
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct CronEntry {
@@ -22,7 +22,7 @@ pub struct CronEntry {
     pub name: String,
     pub schedule: String,
     pub command: String,
-    /// true = Eintrag gehört zu backup-status, false = fremde Zeile.
+    /// true = Eintrag gehört zu backsync, false = fremde Zeile.
     pub managed: bool,
 }
 
@@ -181,10 +181,10 @@ fn block(cfg: &Config) -> String {
     let mut s = String::new();
     s.push_str(BEGIN);
     s.push('\n');
-    s.push_str("# Verwaltet von backup-status. Änderungen werden beim nächsten\n");
+    s.push_str("# Verwaltet von backsync. Änderungen werden beim nächsten\n");
     s.push_str("# Anwenden überschrieben. Eigene Zeilen bleiben erhalten.\n");
     for e in entries {
-        s.push_str(&format!("# backup-status:{}:{} {}\n", e.kind, e.id, e.name));
+        s.push_str(&format!("# backsync:{}:{} {}\n", e.kind, e.id, e.name));
         s.push_str(&format!("{} {}\n", e.schedule, e.command));
     }
     s.push_str(END);
@@ -192,7 +192,7 @@ fn block(cfg: &Config) -> String {
     s
 }
 
-/// Schreibt den backup-status-Block in die Crontab und schaltet die
+/// Schreibt den backsync-Block in die Crontab und schaltet die
 /// systemd-Timer ab, damit nicht doppelt gestartet wird.
 pub fn install(cfg: &Config) -> Result<Vec<String>, String> {
     let current = read_crontab()?;
@@ -241,7 +241,7 @@ pub fn parse(raw: &str) -> CronRead {
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
-            if let Some(rest) = t.strip_prefix("# backup-status:") {
+            if let Some(rest) = t.strip_prefix("# backsync:") {
                 let mut parts = rest.splitn(2, ' ');
                 let tag = parts.next().unwrap_or("");
                 let name = parts.next().unwrap_or("").to_string();
@@ -260,8 +260,7 @@ pub fn parse(raw: &str) -> CronRead {
         }
         let mut entry = pending.take();
         let lower = t.to_lowercase();
-        let managed =
-            lower.contains("backup-status") || lower.contains("backup_status") || entry.is_some();
+        let managed = lower.contains("backsync") || entry.is_some();
         if entry.is_none() && managed {
             // Zeile ohne Kommentar, aber mit unserem Programmnamen.
             let kind = if lower.contains(" run restic ") {
@@ -358,10 +357,10 @@ mod tests {
 
     #[test]
     fn parses_managed_and_foreign_lines() {
-        let text = "# >>> backup-status >>>\n\
-                    # backup-status:restic:dokumente Dokumente\n\
-                    0 3 * * * /home/u/.local/bin/backup-status run restic dokumente >/dev/null 2>&1\n\
-                    # <<< backup-status <<<\n\
+        let text = "# >>> backsync >>>\n\
+                    # backsync:restic:dokumente Dokumente\n\
+                    0 3 * * * /home/u/.local/bin/backsync run restic dokumente >/dev/null 2>&1\n\
+                    # <<< backsync <<<\n\
                     15 2 * * * /usr/bin/restic -r /srv/repo backup /home/u --password-file /home/u/p.pass\n";
         let r = parse(text);
         assert_eq!(r.entries.len(), 1);
@@ -373,7 +372,7 @@ mod tests {
 
     #[test]
     fn block_replaces_only_our_section() {
-        let text = "0 0 * * * user-job\n# >>> backup-status >>>\nold\n# <<< backup-status <<<\n";
+        let text = "0 0 * * * user-job\n# >>> backsync >>>\nold\n# <<< backsync <<<\n";
         let clean = strip_block(text);
         assert!(clean.contains("user-job"));
         assert!(!clean.contains("old"));

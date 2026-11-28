@@ -23,7 +23,7 @@ pub fn bin_path() -> String {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| {
             config::home()
-                .join(".local/bin/backup-status")
+                .join(".local/bin/backsync")
                 .to_string_lossy()
                 .into_owned()
         })
@@ -41,7 +41,7 @@ fn restic_service(cfg: &Config, id: &str) -> String {
     let mut s = String::new();
     s.push_str("[Unit]\n");
     s.push_str(&format!(
-        "Description=Backup-Status: restic „{}“\n",
+        "Description=Backsync: restic „{}“\n",
         job.name
     ));
     s.push_str("StartLimitIntervalSec=3h\nStartLimitBurst=8\n");
@@ -83,7 +83,7 @@ fn sync_service(cfg: &Config, id: &str) -> String {
     let log = log_file(cfg, "sync", id);
     let mut s = String::new();
     s.push_str("[Unit]\n");
-    s.push_str(&format!("Description=Backup-Status: Sync „{}“\n", job.name));
+    s.push_str(&format!("Description=Backsync: Sync „{}“\n", job.name));
     s.push_str("Wants=network-online.target\nAfter=network-online.target\n");
     s.push_str("StartLimitIntervalSec=2h\nStartLimitBurst=4\n");
     s.push_str("OnFailure=notify-failure@%n.service\n\n");
@@ -119,7 +119,7 @@ fn sync_timer(cfg: &Config, id: &str) -> String {
 fn watchdog_service(cfg: &Config) -> String {
     let log = log_file(cfg, "watchdog", "main");
     let mut s = String::new();
-    s.push_str("[Unit]\nDescription=Backup-Status: Wächter\n");
+    s.push_str("[Unit]\nDescription=Backsync: Wächter\n");
     s.push_str("Wants=network-online.target\nAfter=network-online.target\n");
     s.push_str("StartLimitIntervalSec=2h\nStartLimitBurst=6\n");
     s.push_str("OnFailure=notify-failure@%n.service\n\n");
@@ -134,7 +134,7 @@ fn watchdog_service(cfg: &Config) -> String {
 
 fn watchdog_timer(cfg: &Config) -> String {
     let mut s = String::new();
-    s.push_str("[Unit]\nDescription=Backup-Status: Wächter-Zeitplan\n\n");
+    s.push_str("[Unit]\nDescription=Backsync: Wächter-Zeitplan\n\n");
     s.push_str("[Timer]\n");
     s.push_str(&format!("OnStartupSec={}\n", cfg.settings.watchdog_startup));
     s.push_str(&format!(
@@ -274,7 +274,7 @@ pub fn uninstall(cfg: &Config) -> Result<(), String> {
     if let Ok(entries) = fs::read_dir(&dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("backup-status-") && !names.contains(&name) {
+            if name.starts_with("backsync-") && !names.contains(&name) {
                 names.push(name);
             }
         }
