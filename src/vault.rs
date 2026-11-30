@@ -8,10 +8,11 @@ use crate::exec;
 use crate::runner;
 use crate::schedule;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Deserialize, Default, Debug)]
 #[serde(default)]
@@ -20,6 +21,8 @@ pub struct VaultInput {
     pub name: String,
     pub description: String,
     pub storage: String,
+    /// Für freie rclone-Typen (z. B. drive, onedrive, dropbox).
+    pub rclone_type: String,
     pub enabled: bool,
     /// Lokaler Pfad oder Ziel innerhalb eines Remotes.
     pub path: String,
@@ -28,9 +31,11 @@ pub struct VaultInput {
     pub bucket: String,
     pub endpoint: String,
     pub region: String,
+    pub provider: String,
     pub access_key_id: String,
     pub secret_access_key: String,
     pub host: String,
+    pub port: String,
     pub user: String,
     /// Passwort des Speichers (SFTP/WebDAV) – gehört zu rclone.
     pub storage_password: String,
@@ -38,6 +43,32 @@ pub struct VaultInput {
     pub url: String,
     pub vendor: String,
     pub account: String,
+    /// OAuth-Token (z. B. pCloud).
+    pub token: String,
+    /// Rohoptionen aus rclone.conf: Schlüssel → Wert. Leere Werte bedeuten
+    /// „unverändert lassen“, damit verdeckte Passwörter nicht überschrieben
+    /// werden.
+    pub options: BTreeMap<String, String>,
+    /// Optionen, die beim Bearbeiten aus rclone entfernt werden sollen.
+    pub unset: Vec<String>,
+}
+
+/// Eine Option aus der rclone-Konfiguration. `secret` markiert Passwörter,
+/// Tokens und Schlüssel; der Wert ist entschlüsselt, damit er in der
+/// Oberfläche gelesen und bearbeitet werden kann.
+#[derive(Serialize, Clone, Default, Debug)]
+pub struct RcloneOption {
+    pub key: String,
+    pub value: String,
+    pub secret: bool,
+    pub has_value: bool,
+}
+
+#[derive(Serialize, Clone, Default, Debug)]
+pub struct RcloneRemoteConfig {
+    pub name: String,
+    pub kind: String,
+    pub options: Vec<RcloneOption>,
 }
 
 #[derive(Serialize, Default, Clone)]
@@ -140,10 +171,94 @@ fn non_empty(v: &str, label: &str) -> Result<(), String> {
     }
 }
 
-/// Legt einen Tresor an oder aktualisiert ihn. Gibt die vollständige
-/// Konfiguration zurück.
+/// Liefert den tatsächlichen rclone-Backend-Typ. Freie Typen stehen in
+/// `rclone_type`; `local` ist die Kurzform für ein rclone-`alias`-Remote.
+fn input_kind(input: &VaultInput) -> String {
+    let storage = input.storage.trim().to_lowercase();
+    if storage.is_empty() {
+        return "local".into();
+    }
+    if matches!(storage.as_str(), "other" | "custom" | "rclone") {
+        input.rclone_type.trim().to_lowercase()
+    } else {
+        storage
+    }
+}
+
+fn insert_opt(opts: &mut BTreeMap<String, String>, k: &str, v: &str, skip_empty: bool) {
+    let k = k.trim();
+    if k.is_empty() || (skip_empty && v.trim().is_empty()) {
+        return;
+    }
+    opts.insert(k.to_string(), v.to_string());
+}
+
+/// Baut die Schlüssel/Wert-Paare für `rclone config create/update`.
+/// Beim Anlegen werden leere Felder ausgelassen; beim Bearbeiten werden sie
+/// mitgeschickt, damit ein geleertes Feld den Wert auch wirklich entfernt.
+fn option_pairs(input: &VaultInput, kind: &str, creating: bool) -> Vec<(String, String)> {
+    let mut opts: BTreeMap<String, String> = BTreeMap::new();
+    if creating {
+        match kind {
+            "s3" if input.provider.trim().is_empty() => {
+                insert_opt(&mut opts, "provider", "Other", false);
+            }
+            "sftp" if input.port.trim().is_empty() => {
+                insert_opt(&mut opts, "port", "22", false);
+            }
+            "webdav" if input.vendor.trim().is_empty() => {
+                insert_opt(&mut opts, "vendor", "other", false);
+            }
+            _ => {}
+        }
+    }
+    // Freie Optionen aus dem erweiterten Editor zuerst; fachliche Felder
+    // darunter dürfen sie überschreiben. Leere freie Optionen werden nie
+    // geschrieben – die Oberfläche entfernt sie stattdessen per `unset`.
+    for (k, v) in &input.options {
+        insert_opt(&mut opts, k, v, true);
+    }
+    let skip = creating;
+    match kind {
+        "s3" => {
+            insert_opt(&mut opts, "provider", &input.provider, true);
+            insert_opt(&mut opts, "endpoint", &input.endpoint, skip);
+            insert_opt(&mut opts, "region", &input.region, skip);
+            insert_opt(&mut opts, "access_key_id", &input.access_key_id, skip);
+            insert_opt(&mut opts, "secret_access_key", &input.secret_access_key, skip);
+        }
+        "sftp" => {
+            insert_opt(&mut opts, "host", &input.host, skip);
+            insert_opt(&mut opts, "user", &input.user, skip);
+            insert_opt(&mut opts, "port", &input.port, true);
+            insert_opt(&mut opts, "pass", &input.storage_password, skip);
+            insert_opt(&mut opts, "key_file", &input.key_file, skip);
+        }
+        "webdav" => {
+            insert_opt(&mut opts, "url", &input.url, skip);
+            insert_opt(&mut opts, "vendor", &input.vendor, true);
+            insert_opt(&mut opts, "user", &input.user, skip);
+            insert_opt(&mut opts, "pass", &input.storage_password, skip);
+        }
+        "b2" => {
+            insert_opt(&mut opts, "account", &input.account, skip);
+            insert_opt(&mut opts, "key", &input.secret_access_key, skip);
+        }
+        "pcloud" => {
+            insert_opt(&mut opts, "token", &input.token, skip);
+        }
+        _ => {}
+    }
+    opts.into_iter().collect()
+}
+
+/// Legt ein neues rclone-Remote an (lokaler Ordner als `alias`, sonst mit
+/// Backend-Typ und den übergebenen Optionen).
 fn rclone_create(input: &VaultInput) -> Result<String, String> {
-    let kind = input.storage.trim().to_lowercase();
+    let kind = input_kind(input);
+    if kind.is_empty() {
+        return Err("Bitte einen rclone-Speichertyp angeben".into());
+    }
     let name = if input.remote.trim().is_empty() {
         let remotes: Vec<String> = rclone_remotes_typed()
             .into_iter()
@@ -154,7 +269,24 @@ fn rclone_create(input: &VaultInput) -> Result<String, String> {
         input.remote.trim().trim_end_matches(':').to_string()
     };
     non_empty(&name, "rclone-Name")?;
-    if kind == "local" || kind.is_empty() {
+    if kind != "local" && kind != "alias" && provider_has_token(&kind) {
+        let has_auth = !input.token.trim().is_empty()
+            || input.options.iter().any(|(k, v)| {
+                !v.trim().is_empty()
+                    && matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "token" | "service_account_file" | "service_account_credentials"
+                    )
+            });
+        if !has_auth {
+            return Err(format!(
+                "Das Backend „{}“ benötigt einen OAuth-Token oder eine Dienstkonto-Datei. \
+                 Token im Feld eintragen oder unter „Weitere rclone-Optionen“ setzen.",
+                kind
+            ));
+        }
+    }
+    if kind == "local" || kind == "alias" {
         let path = absolute_path(&input.path);
         non_empty(&path, "Speicherort")?;
         let out = exec::run(
@@ -176,50 +308,20 @@ fn rclone_create(input: &VaultInput) -> Result<String, String> {
             Err(out.stderr.trim().to_string())
         };
     }
-    if kind == "pcloud" || kind == "rclone" {
-        return Err(
-            "pCloud und OAuth-Remotes bitte einmal mit „rclone config“ einrichten – danach \
-             erscheinen sie automatisch als Ziel."
-                .into(),
-        );
-    }
-    if !["s3", "sftp", "webdav", "b2"].contains(&kind.as_str()) {
-        return Err(format!("Unbekannter rclone-Typ: {}", kind));
-    }
+    let pairs = option_pairs(input, &kind, true);
     let mut args: Vec<String> = vec!["config".into(), "create".into(), name.clone(), kind.clone()];
-    let mut pair = |k: &str, v: &str| {
-        if !v.trim().is_empty() {
-            args.push(k.into());
-            args.push(v.trim().into());
-        }
-    };
-    match kind.as_str() {
-        "s3" => {
-            pair("provider", "Other");
-            pair("endpoint", &input.endpoint);
-            pair("region", &input.region);
-            pair("access_key_id", &input.access_key_id);
-            pair("secret_access_key", &input.secret_access_key);
-        }
-        "sftp" => {
-            pair("host", &input.host);
-            pair("user", &input.user);
-            pair("port", "22");
-            pair("pass", &input.storage_password);
-            pair("key_file", &input.key_file);
-        }
-        "webdav" => {
-            pair("url", &input.url);
-            pair("vendor", &input.vendor);
-            pair("user", &input.user);
-            pair("pass", &input.storage_password);
-        }
-        "b2" => {
-            pair("account", &input.account);
-            pair("key", &input.secret_access_key);
-        }
-        _ => {}
+    for (k, v) in pairs {
+        args.push(k);
+        args.push(v);
     }
+    // Passwortfelder immer eindeutig verdeckt ablegen (auch wenn der Wert
+    // zufällig wie ein bereits verdeckter String aussieht).
+    args.push("--obscure".into());
+    // Bei OAuth-Backends darf rclone keinen Browser-Login starten (der würde
+    // die Oberfläche blockieren). Die Option ist bei allen Backends erlaubt
+    // und wird nicht in der rclone.conf gespeichert.
+    args.push("config_refresh_token".into());
+    args.push("false".into());
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let out = exec::run(
         "rclone",
@@ -234,6 +336,62 @@ fn rclone_create(input: &VaultInput) -> Result<String, String> {
     }
 }
 
+fn rclone_update(name: &str, kind: &str, input: &VaultInput) -> Result<(), String> {
+    let unset: Vec<String> = input
+        .unset
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "type")
+        .collect();
+    if !unset.is_empty() {
+        let mut args: Vec<String> = vec!["config".into(), "unset".into(), name.to_string()];
+        args.extend(unset);
+        let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = exec::run(
+            "rclone",
+            &args_ref,
+            &[],
+            std::time::Duration::from_secs(30),
+        );
+        if !out.ok() {
+            return Err(out.stderr.trim().to_string());
+        }
+    }
+
+    let pairs = if kind == "alias" {
+        let path = absolute_path(&input.path);
+        non_empty(&path, "Speicherort")?;
+        vec![("remote".to_string(), path)]
+    } else {
+        option_pairs(input, kind, false)
+    };
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let mut args: Vec<String> = vec!["config".into(), "update".into(), name.to_string()];
+    for (k, v) in pairs {
+        args.push(k);
+        args.push(v);
+    }
+    // Kein interaktiver OAuth-Refresh beim bloßen Bearbeiten von Optionen.
+    // `--obscure` legt Passwortfelder zuverlässig verdeckt ab.
+    args.push("--obscure".into());
+    args.push("config_refresh_token".into());
+    args.push("false".into());
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = exec::run(
+        "rclone",
+        &args_ref,
+        &[],
+        std::time::Duration::from_secs(120),
+    );
+    if out.ok() {
+        Ok(())
+    } else {
+        Err(out.stderr.trim().to_string())
+    }
+}
+
 pub fn save(cfg: &Config, input: VaultInput) -> Result<(Config, String), String> {
     let mut cfg = cfg.clone();
     non_empty(&input.name, "Name")?;
@@ -243,20 +401,24 @@ pub fn save(cfg: &Config, input: VaultInput) -> Result<(Config, String), String>
         cfg.vaults.iter().position(|v| v.id == input.id.trim())
     };
 
-    // Vorhandenes Ziel bearbeiten: rclone verwaltet die Verbindungsdaten.
+    // Vorhandenes Ziel bearbeiten: sämtliche Verbindungsdaten liegen in rclone
+    // und werden über die rclone-CLI dort aktualisiert.
     if let Some(i) = existing_idx {
         let old = cfg.vaults[i].clone();
         if !old.rclone_remote.is_empty() {
-            // Nur lokale Alias-Ziele haben einen Pfad, den wir ändern dürfen.
-            if old.storage == "local" && !input.path.trim().is_empty() {
-                let path = absolute_path(&input.path);
-                let _ = exec::run(
-                    "rclone",
-                    &["config", "update", old.id.as_str(), "remote", path.as_str()],
-                    &[],
-                    std::time::Duration::from_secs(30),
-                );
+            let kind = if old.storage == "local" || old.storage == "alias" {
+                "alias"
+            } else {
+                old.storage.as_str()
+            };
+            let requested = input_kind(&input);
+            if !requested.is_empty()
+                && requested != kind
+                && !(kind == "alias" && requested == "local")
+            {
+                return Err("Der rclone-Typ eines vorhandenen Ziels lässt sich nicht ändern.".into());
             }
+            rclone_update(&old.rclone_remote, kind, &input)?;
             config::save(&cfg)?;
             return Ok((config::load(), old.id));
         }
@@ -276,14 +438,7 @@ pub fn save(cfg: &Config, input: VaultInput) -> Result<(Config, String), String>
         return Ok((config::load(), old.id));
     }
 
-    // Neues lokales Ziel: als rclone-Alias-Remote anlegen.
-    if input.storage == "local" || input.storage.is_empty() {
-        let name = rclone_create(&input)?;
-        config::save(&cfg)?;
-        return Ok((config::load(), name));
-    }
-
-    // Neues rclone-Remote direkt in die rclone-Konfiguration schreiben.
+    // Neues Ziel: rclone-Remote direkt in der rclone-Konfiguration anlegen.
     let name = rclone_create(&input)?;
     config::save(&cfg)?;
     Ok((config::load(), name))
@@ -312,18 +467,26 @@ pub fn remove(cfg: &Config, id: &str) -> Result<Config, String> {
             job.enabled = false;
         }
     }
-    config::save(&cfg)?;
-    // Lokale Alias-Ziele gehören uns und werden aus rclone entfernt.
+    // Ziele sind rclone-Remotes. Das Entfernen in der Oberfläche entfernt
+    // deshalb auch das Remote aus der rclone-Konfiguration.
     if let Some(v) = &removed {
-        if v.storage == "local" && !v.rclone_remote.is_empty() {
-            let _ = exec::run(
+        if !v.rclone_remote.is_empty() {
+            let out = exec::run(
                 "rclone",
                 &["config", "delete", v.rclone_remote.as_str()],
                 &[],
                 std::time::Duration::from_secs(30),
             );
+            if !out.ok() && rclone_remotes_typed().iter().any(|(n, _)| n == &v.rclone_remote) {
+                return Err(format!(
+                    "rclone-Remote {} konnte nicht gelöscht werden: {}",
+                    v.rclone_remote,
+                    out.stderr.trim()
+                ));
+            }
         }
     }
+    config::save(&cfg)?;
     // Nur Dateien löschen, die zu diesem Ziel gehören.
     let conf = rclone_config_path(id);
     if conf.exists() {
@@ -368,6 +531,272 @@ pub fn rclone_remotes_typed() -> Vec<(String, String)> {
         .into_iter()
         .map(|(name, kind, _)| (name, kind))
         .collect()
+}
+
+/// Von rclone als geheim markierte Optionen je Backend. Wird einmalig aus
+/// `rclone config providers` geladen, damit keine Passwörter an die
+/// Oberfläche gelangen. Gleichzeitig merken wir uns, ob ein Backend einen
+/// OAuth-Token kennt – dann darf ohne Token kein Browser-Login starten.
+#[derive(Default)]
+struct ProviderInfo {
+    passwords: HashSet<String>,
+    options: HashSet<String>,
+}
+
+fn provider_info() -> &'static HashMap<String, ProviderInfo> {
+    static CACHE: OnceLock<HashMap<String, ProviderInfo>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut map: HashMap<String, ProviderInfo> = HashMap::new();
+        let out = exec::run(
+            "rclone",
+            &["config", "providers"],
+            &[],
+            std::time::Duration::from_secs(30),
+        );
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(out.stdout.trim()) else {
+            return map;
+        };
+        let Some(providers) = v.as_array() else {
+            return map;
+        };
+        for p in providers {
+            let kind = p
+                .get("Name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if kind.is_empty() {
+                continue;
+            }
+            let mut info = ProviderInfo::default();
+            if let Some(opts) = p.get("Options").and_then(|x| x.as_array()) {
+                for o in opts {
+                    let key = o.get("Name").and_then(|x| x.as_str()).unwrap_or("");
+                    if key.is_empty() {
+                        continue;
+                    }
+                    info.options.insert(key.to_string());
+                    if o.get("IsPassword")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false)
+                    {
+                        info.passwords.insert(key.to_string());
+                    }
+                }
+            }
+            map.insert(kind, info);
+        }
+        map
+    })
+}
+
+fn provider_has_token(kind: &str) -> bool {
+    provider_info()
+        .get(&kind.to_ascii_lowercase())
+        .map(|p| p.options.contains("token"))
+        .unwrap_or(false)
+}
+
+/// Namensmuster für Geheimnisse. rclone markiert viele Bezeichner (Host,
+/// Benutzer, Konto, Client-ID) ebenfalls als „sensitive“; die dürfen in der
+/// Oberfläche sichtbar bleiben.
+fn looks_secret(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    if matches!(
+        k.as_str(),
+        "key_file"
+            | "access_key_id"
+            | "client_id"
+            | "host"
+            | "user"
+            | "username"
+            | "account"
+            | "tenant"
+            | "root_folder_id"
+            | "drive_id"
+            | "project_number"
+            | "endpoint"
+            | "url"
+            | "port"
+            | "region"
+            | "provider"
+            | "vendor"
+            | "team_drive"
+            | "impersonate"
+            | "impersonate_admin"
+    ) {
+        return false;
+    }
+    matches!(
+        k.as_str(),
+        "pass"
+            | "password"
+            | "token"
+            | "key"
+            | "secret"
+            | "secret_access_key"
+            | "client_secret"
+            | "service_account_credentials"
+            | "sas_url"
+            | "connection_string"
+            | "key_pem"
+            | "bearer_token"
+            | "auth_token"
+            | "session_token"
+            | "access_token"
+            | "client_certificate_password"
+    ) || k.ends_with("_pass")
+        || k.ends_with("_password")
+        || k.ends_with("_secret")
+        || k.ends_with("_token")
+        || (k.ends_with("_key") && !k.ends_with("_key_id"))
+        || k.contains("customer_key")
+}
+
+fn is_secret_option(kind: &str, key: &str) -> bool {
+    if let Some(info) = provider_info().get(&kind.to_ascii_lowercase()) {
+        if info.passwords.contains(key) {
+            return true;
+        }
+    }
+    looks_secret(key)
+}
+
+fn is_password_option(kind: &str, key: &str) -> bool {
+    provider_info()
+        .get(&kind.to_ascii_lowercase())
+        .map(|info| info.passwords.contains(key))
+        .unwrap_or(false)
+}
+
+/// Entschlüsselt ein von rclone verdeckt gespeichertes Passwort. Schlägt das
+/// fehl (z. B. weil der Wert in der Datei bereits im Klartext steht), wird der
+/// Rohwert unverändert zurückgegeben.
+fn reveal_password(obscured: &str) -> Option<String> {
+    let out = exec::run(
+        "rclone",
+        &["reveal", obscured],
+        &[],
+        std::time::Duration::from_secs(10),
+    );
+    if !out.ok() {
+        return None;
+    }
+    Some(out.stdout.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Vollständige rclone-Konfiguration für die Oberfläche. Passwortfelder werden
+/// über `rclone reveal` entschlüsselt, damit sie wie alle anderen Werte
+/// gelesen und bearbeitet werden können.
+pub fn rclone_configs() -> Vec<RcloneRemoteConfig> {
+    let out = exec::run(
+        "rclone",
+        &["config", "dump"],
+        &[],
+        std::time::Duration::from_secs(15),
+    );
+    let v: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap_or_default();
+    let mut revealed: HashMap<String, String> = HashMap::new();
+    let mut list = Vec::new();
+    if let Some(obj) = v.as_object() {
+        for (name, val) in obj {
+            let kind = val
+                .get("type")
+                .and_then(|t| t.as_str())
+                .unwrap_or("rclone")
+                .to_string();
+            let mut options = Vec::new();
+            if let Some(map) = val.as_object() {
+                for (key, value) in map {
+                    if key == "type" {
+                        continue;
+                    }
+                    let raw = match value {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    let has_value = !raw.is_empty();
+                    let secret = is_secret_option(&kind, key);
+                    let value = if has_value && is_password_option(&kind, key) {
+                        if let Some(plain) = revealed.get(&raw) {
+                            plain.clone()
+                        } else {
+                            let plain = reveal_password(&raw).unwrap_or_else(|| raw.clone());
+                            revealed.insert(raw.clone(), plain.clone());
+                            plain
+                        }
+                    } else {
+                        raw
+                    };
+                    options.push(RcloneOption {
+                        key: key.clone(),
+                        value,
+                        secret,
+                        has_value,
+                    });
+                }
+            }
+            options.sort_by(|a, b| a.key.cmp(&b.key));
+            list.push(RcloneRemoteConfig {
+                name: name.clone(),
+                kind,
+                options,
+            });
+        }
+    }
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list
+}
+
+fn extract_authorize_token(text: &str) -> Option<String> {
+    if let Some(start) = text.find("--->") {
+        let rest = &text[start + 4..];
+        let end = rest.find("<---").unwrap_or(rest.len());
+        let token = rest[..end].trim();
+        if token.starts_with('{') {
+            return Some(token.to_string());
+        }
+    }
+    for line in text.lines().rev() {
+        let l = line.trim();
+        if l.starts_with('{') && l.ends_with('}') && serde_json::from_str::<serde_json::Value>(l).is_ok()
+        {
+            return Some(l.to_string());
+        }
+    }
+    None
+}
+
+/// Startet die OAuth-Anmeldung eines Backends über `rclone authorize` und
+/// liefert den Token zurück. Der Browser wird von rclone geöffnet; die
+/// Oberfläche wartet währenddessen auf die Rückmeldung.
+pub fn rclone_authorize(provider: &str) -> Result<String, String> {
+    let provider = provider.trim();
+    if provider.is_empty() {
+        return Err("Bitte einen rclone-Typ für die Anmeldung angeben".into());
+    }
+    let out = exec::run(
+        "rclone",
+        &["authorize", provider],
+        &[],
+        std::time::Duration::from_secs(300),
+    );
+    if !out.ok() {
+        let msg = if out.code == 124 {
+            "Zeitüberschreitung – die Anmeldung im Browser wurde nicht abgeschlossen.".to_string()
+        } else {
+            let err = out.stderr.trim();
+            if err.is_empty() {
+                "rclone-Anmeldung fehlgeschlagen".to_string()
+            } else {
+                err.to_string()
+            }
+        };
+        return Err(msg);
+    }
+    extract_authorize_token(&out.stdout)
+        .or_else(|| extract_authorize_token(&out.stderr))
+        .ok_or_else(|| "rclone hat keinen Token geliefert.".to_string())
 }
 
 fn absolute_path(p: &str) -> String {
@@ -1348,5 +1777,78 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].name, "pcloud");
         assert_eq!(v[1].repository, "rclone:pcloud2:");
+    }
+
+    #[test]
+    fn option_pairs_skips_empty_secrets_and_keeps_free_options() {
+        let input = VaultInput {
+            storage: "sftp".into(),
+            host: "example.com".into(),
+            storage_password: String::new(),
+            options: BTreeMap::from([
+                ("key_file".to_string(), "/tmp/key".to_string()),
+                ("pass".to_string(), String::new()),
+            ]),
+            ..Default::default()
+        };
+        let pairs: BTreeMap<String, String> = option_pairs(&input, "sftp", true)
+            .into_iter()
+            .collect();
+        assert_eq!(pairs.get("host").map(String::as_str), Some("example.com"));
+        assert_eq!(pairs.get("port").map(String::as_str), Some("22"));
+        assert_eq!(pairs.get("key_file").map(String::as_str), Some("/tmp/key"));
+        assert!(!pairs.contains_key("pass"));
+    }
+
+    #[test]
+    fn option_pairs_keeps_empty_fields_when_updating() {
+        let input = VaultInput {
+            storage: "sftp".into(),
+            host: "example.com".into(),
+            storage_password: String::new(),
+            ..Default::default()
+        };
+        let pairs: BTreeMap<String, String> =
+            option_pairs(&input, "sftp", false).into_iter().collect();
+        assert_eq!(pairs.get("pass").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn custom_rclone_type_is_used() {
+        let input = VaultInput {
+            storage: "other".into(),
+            rclone_type: "drive".into(),
+            ..Default::default()
+        };
+        assert_eq!(input_kind(&input), "drive");
+    }
+
+    #[test]
+    fn authorize_token_is_extracted() {
+        let out = "NOTICE: waiting\nPaste the following into your remote machine --->\n{\"access_token\":\"abc\",\"token_type\":\"bearer\"}\n<---End paste\n";
+        assert_eq!(
+            extract_authorize_token(out).as_deref(),
+            Some("{\"access_token\":\"abc\",\"token_type\":\"bearer\"}")
+        );
+        assert_eq!(extract_authorize_token("kein token"), None);
+    }
+
+    #[test]
+    fn secret_detection_keeps_identifiers_visible() {
+        for key in ["host", "user", "account", "access_key_id", "client_id", "key_file"] {
+            assert!(!looks_secret(key), "{} sollte sichtbar sein", key);
+        }
+        for key in [
+            "pass",
+            "password",
+            "secret_access_key",
+            "key",
+            "token",
+            "client_secret",
+            "bearer_token",
+            "sse_customer_key",
+        ] {
+            assert!(looks_secret(key), "{} sollte verdeckt sein", key);
+        }
     }
 }

@@ -106,6 +106,20 @@ async fn rclone_remotes() -> Vec<String> {
 }
 
 #[tauri::command]
+async fn rclone_configs() -> Vec<vault::RcloneRemoteConfig> {
+    tauri::async_runtime::spawn_blocking(vault::rclone_configs)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn rclone_authorize(provider: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || vault::rclone_authorize(&provider))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn system_scan() -> vault::ScanResult {
     tauri::async_runtime::spawn_blocking(|| {
         let cfg = config::load();
@@ -1110,6 +1124,8 @@ fn run_ui() {
             target_save,
             target_remove,
             rclone_remotes,
+            rclone_configs,
+            rclone_authorize,
             system_scan,
             system_import,
             migrate,
