@@ -89,11 +89,16 @@ backsync apply        # schreibt den cron-Block (oder systemd-Timer)
 ### Ziele (Speicherorte)
 
 Ziele liegen **ausschließlich in rclone**. Die Zielliste wird bei jedem Laden
-aus der rclone-Konfiguration gelesen (`rclone config dump`). Neue
-S3-/SFTP-/WebDAV-/B2-Ziele werden über `rclone config create` angelegt, lokale
-Ordner liegen als rclone-`alias`-Remotes vor, und pCloud & Co. richtest du
-einmal mit `rclone config` ein – danach erscheinen sie automatisch als Ziel.
-Die Zugangsdaten bleiben in `~/.config/rclone/rclone.conf`.
+aus der rclone-Konfiguration gelesen (`rclone config dump`). Die Oberfläche
+liest dabei nicht nur die Namen, sondern alle Optionen des Remotes. Neue Ziele
+und Änderungen an Verbindungsdaten schreibt sie über `rclone config
+create`/`update` direkt nach `~/.config/rclone/rclone.conf` – ein manuelles
+`rclone config` ist nicht nötig. Unterstützt werden lokale Ordner (als
+rclone-`alias`), S3, SFTP, WebDAV, Backblaze B2, pCloud (Anmeldung im Browser
+oder Token) sowie beliebige weitere rclone-Backends über Typ- und
+Options-Editor. Passwörter und Tokens werden über `rclone reveal` entschlüsselt
+und als Passwortfeld mit Anzeigen-Schaltfläche dargestellt; beim Speichern legt
+rclone sie wieder verdeckt ab.
 
 Für restic wird daraus `repository = rclone:<remote>:<pfad>`, für Sync
 `target = <remote>:<pfad>`. Dadurch steht dieselbe Zielliste für beide
@@ -103,7 +108,8 @@ im Ziel verwenden, damit rclone keine restic-Repository-Dateien abgleicht.
 In der TOML stehen nur Aufträge. `repository`, `sync_target`, `rclone_remote`
 und `location` werden beim Laden aus rclone berechnet; `repository`/`target`
 eines Auftrags ergeben sich aus Ziel + `target_path`. Der Name des
-rclone-Remotes ist zugleich der Anzeigename – umbenennen mit `rclone config`.
+rclone-Remotes ist zugleich der Anzeigename. Löschen in der Oberfläche entfernt
+das Ziel aus Backsync und aus rclone; die Daten auf dem Ziel bleiben erhalten.
 
 Bestehende native restic-Repositories (z. B. `s3:…` oder `sftp:…`) bleiben am
 Auftrag und funktionieren weiter.
@@ -218,17 +224,20 @@ Bei systemd werden die Cron-Zeitpläne als gültige Intervalle abgebildet
 
 ### Oberfläche
 
-Sechs Bereiche: **Übersicht**, **Schützen**, **Sync**, **Wiederherstellen**,
+Sechs Bereiche: **Übersicht**, **Backup**, **Sync**, **Wiederherstellen**,
 **Verlauf**, **Einstellungen** – mit Top-Navigation, Zeitleiste der letzten
 Läufe, Kennzahlen in der Kopfzeile und Filter-Reitern. Der Bereich
-**Schützen** trennt Sicherungsaufträge und Ziele; die Sync-Seite verwendet
+**Backup** trennt Sicherungsaufträge und Ziele; die Sync-Seite verwendet
 dieselbe Zielliste.
 
-- **Ziel**: Das sind die rclone-Remotes (z. B. `pcloud`). Sie werden aus der
-  rclone-Konfiguration gelesen. Neue S3/SFTP/WebDAV/B2-Remotes werden über
-  `rclone config create` dorthin geschrieben; pCloud & Co. einmal mit
-  `rclone config` einrichten. Lokale Ordner sind ebenfalls möglich. Ziele
-  speichern kein restic-Passwort.
+- **Ziel**: Das sind die rclone-Remotes (z. B. `pcloud`). Die Oberfläche liest
+  Name, Typ und alle Optionen aus der rclone-Konfiguration und schreibt
+  Änderungen über `rclone config create`/`update` zurück. Neue Ziele für
+  lokale Ordner, S3, SFTP, WebDAV, B2, pCloud und beliebige andere Backends
+  lassen sich direkt anlegen; OAuth-Backends melden sich auf Wunsch im Browser
+  an. Ein manuelles `rclone config` ist nicht nötig. Passwörter und Tokens
+  stehen als Passwortfeld mit Anzeigen-Schaltfläche bereit; rclone legt sie
+  beim Speichern wieder verdeckt ab. Ziele speichern kein restic-Passwort.
 - **Sicherungsauftrag** anlegen: Quellen sammeln, Ziel und Pfad im Ziel wählen,
   restic-Passwort setzen (neu oder vorhandene Passwortdatei), Zeitplan
   (Vorgaben oder eigener Cron-Ausdruck) und Aufbewahrung festlegen.

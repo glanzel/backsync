@@ -88,11 +88,15 @@ backsync apply        # writes the cron block (or systemd timers)
 ### Targets (storage locations)
 
 Targets live **exclusively in rclone**. Backsync reads the target list from the
-rclone configuration on every load (`rclone config dump`). New S3/SFTP/WebDAV/B2
-targets are created with `rclone config create`, local folders are stored as
-rclone `alias` remotes, and pCloud & co. are set up once with `rclone config`
-and then show up automatically. Credentials stay in
-`~/.config/rclone/rclone.conf`.
+rclone configuration on every load (`rclone config dump`). The UI reads not only
+the names but every option of each remote. New targets and changes to
+connection data are written back to `~/.config/rclone/rclone.conf` via
+`rclone config create`/`update` – no manual `rclone config` needed. Local
+folders (as rclone `alias`), S3, SFTP, WebDAV, Backblaze B2, pCloud (browser
+login or token), and any other rclone backend can be configured through the
+type and options editor. Passwords and tokens are decrypted via
+`rclone reveal` and shown as password fields with a show button; rclone stores
+them obscured again on save.
 
 For restic this becomes `repository = rclone:<remote>:<path>`, for sync
 `target = <remote>:<path>`. The same target list is available to both job types
@@ -102,7 +106,8 @@ not mirror restic repository files.
 The TOML holds jobs only. `repository`, `sync_target`, `rclone_remote`, and
 `location` are computed from rclone on load; a job's `repository`/`target`
 follow from target + `target_path`. The rclone remote name is also the display
-name – rename a remote with `rclone config`.
+name. Deleting in the UI removes the target from Backsync and from rclone; the
+data on the target is left untouched.
 
 Existing native restic repositories (e.g. `s3:…` or `sftp:…`) stay on the job
 and keep working.
@@ -212,15 +217,18 @@ With systemd, cron schedules are mapped to valid intervals (`1h`, `24h`,
 
 ### Desktop UI
 
-Six areas: **Overview**, **Protect**, **Sync**, **Restore**, **History**,
+Six areas: **Overview**, **Backup**, **Sync**, **Restore**, **History**,
 **Settings** – with top navigation, a timeline of recent runs, headline
-figures, and filter tabs. **Protect** separates backup jobs and targets; the
+figures, and filter tabs. **Backup** separates backup jobs and targets; the
 sync page uses the same target list.
 
-- **Target**: these are the rclone remotes (e.g. `pcloud`), read from the
-  rclone configuration. New S3/SFTP/WebDAV/B2 remotes are written there via
-  `rclone config create`; pCloud & co. are set up once with `rclone config`.
-  Local folders work too. Targets store no restic password.
+- **Target**: these are the rclone remotes (e.g. `pcloud`). The UI reads name,
+  type, and every option from the rclone configuration and writes changes back
+  via `rclone config create`/`update`. New targets for local folders, S3, SFTP,
+  WebDAV, B2, pCloud, and arbitrary other backends can be created right there;
+  OAuth backends can sign in through the browser. No manual `rclone config` is
+  required. Passwords and tokens use password fields with a show button; rclone
+  stores them obscured again on save. Targets store no restic password.
 - **Create a backup job**: collect sources, choose target and path within the
   target, set the restic password (new or an existing password file), choose a
   schedule (presets or a custom cron expression) and retention.

@@ -393,11 +393,11 @@ let st = null;
 let filter = "all";
 let modal = null;
 let scanResult = null;
-let rcloneRemotes = [];
+let rcloneConfigs = {};
 
 const pages = [
   ["overview", "Übersicht"],
-  ["backup", "Schützen"],
+  ["backup", "Backup"],
   ["sync", "Sync"],
   ["restore", "Wiederherstellen"],
   ["history", "Verlauf"],
@@ -772,7 +772,7 @@ function targetCard(v) {
     ${v.description ? `<div class="vmeta">${esc(v.description)}</div>` : ""}
     <div class="vacts">
       <button class="btn ghost sm" data-edit-target="${esc(v.id)}">Bearbeiten</button>
-      ${v.storage === "local" ? `<button class="btn danger sm" data-del-target="${esc(v.id)}">Löschen</button>` : `<span class="hint mono" style="align-self:center">rclone config delete ${esc(v.rclone_remote)}</span>`}
+      <button class="btn danger sm" data-del-target="${esc(v.id)}">Löschen</button>
     </div>
   </div>`;
 }
@@ -783,7 +783,7 @@ function pageBackup() {
   return `
     <div class="hero pagehead">
       <div class="grow">
-        <h2>Schützen</h2>
+        <h2>Backup</h2>
         <p>Sichern Sie Ihre Daten in Ziele; restic verschlüsselt die Snapshots. Die Angaben werden nach restic, rclone und cron übersetzt.</p>
       </div>
       <button class="btn ghost" id="import-system">Migration</button>
@@ -809,13 +809,35 @@ function pageBackup() {
 }
 
 /* ================= Assistenten ================= */
+async function loadRcloneConfigs() {
+  try {
+    const list = await inv("rclone_configs");
+    rcloneConfigs = {};
+    for (const r of list) rcloneConfigs[r.name] = r;
+  } catch (e) {
+    rcloneConfigs = {};
+  }
+}
+
+const RCLONE_KNOWN_KEYS = {
+  s3: ["provider", "endpoint", "region", "access_key_id", "secret_access_key"],
+  sftp: ["host", "user", "port", "pass", "key_file"],
+  webdav: ["url", "vendor", "user", "pass"],
+  b2: ["account", "key"],
+  pcloud: ["token"]
+};
+function knownOptionKeys(kind) {
+  if (kind === "alias" || kind === "local") return ["remote"];
+  return RCLONE_KNOWN_KEYS[kind] || [];
+}
+
 function defaultTarget() {
   return {
-    id: "", name: "", description: "", storage: "local", path: "",
-    remote: "", bucket: "", endpoint: "", region: "", access_key_id: "",
-    secret_access_key: "", host: "", user: "",
-    storage_password: "", key_file: "", url: "", vendor: "", account: "",
-    enabled: true
+    id: "", name: "", description: "", storage: "local", rclone_type: "", path: "",
+    remote: "", provider: "", bucket: "", endpoint: "", region: "", access_key_id: "",
+    secret_access_key: "", host: "", port: "", user: "",
+    storage_password: "", key_file: "", url: "", vendor: "", account: "", token: "",
+    options: [], unset: [], enabled: true
   };
 }
 function targetToData(v) {
@@ -823,50 +845,62 @@ function targetToData(v) {
   if (!v) return d;
   Object.assign(d, {
     id: v.id || "", name: v.name || "", description: v.description || "",
-    storage: v.storage || "local", path: v.path || "",
-    remote: v.rclone_remote ? v.rclone_remote + ":" : "",
-    bucket: v.bucket || "", endpoint: v.endpoint || "", region: v.region || "",
-    host: v.host || "", user: v.user || "", url: v.url || "", vendor: v.vendor || "",
-    account: v.account || "", enabled: !!v.enabled
+    enabled: !!v.enabled, path: v.path || ""
   });
-  if (d.storage === "rclone") {
-    const loc = v.location || "";
-    const i = loc.indexOf(":");
-    if (i > 0) {
-      d.remote = loc.slice(0, i + 1);
-      d.path = loc.slice(i + 1).replace(/^\//, "");
-    } else {
-      d.path = loc;
+  const remote = v.rclone_remote || "";
+  d.remote = remote;
+  d.storage = v.storage || "local";
+  d.rclone_type = v.storage || "";
+  const rc = remote ? rcloneConfigs[remote] : null;
+  if (rc) {
+    d.remote = rc.name;
+    d.rclone_type = rc.kind;
+    d.storage = rc.kind === "alias" ? "local" : rc.kind;
+    const get = (k) => {
+      const o = (rc.options || []).find(x => x.key === k);
+      return o ? o.value : "";
+    };
+    if (rc.kind === "alias") {
+      d.path = get("remote");
+    } else if (rc.kind === "s3") {
+      d.provider = get("provider");
+      d.endpoint = get("endpoint");
+      d.region = get("region");
+      d.access_key_id = get("access_key_id");
+      d.secret_access_key = get("secret_access_key");
+    } else if (rc.kind === "sftp") {
+      d.host = get("host");
+      d.user = get("user");
+      d.port = get("port");
+      d.key_file = get("key_file");
+      d.storage_password = get("pass");
+    } else if (rc.kind === "webdav") {
+      d.url = get("url");
+      d.vendor = get("vendor");
+      d.user = get("user");
+      d.storage_password = get("pass");
+    } else if (rc.kind === "b2") {
+      d.account = get("account");
+      d.secret_access_key = get("key");
+    } else if (rc.kind === "pcloud") {
+      d.token = get("token");
     }
-  } else if (d.storage === "s3" || d.storage === "b2") {
-    if (!d.bucket) {
-      const loc = v.location || "";
-      const i = loc.indexOf("/");
-      if (i > 0) { d.bucket = loc.slice(0, i); d.path = loc.slice(i + 1); }
-      else d.bucket = loc;
-    }
-  } else if (d.storage === "sftp") {
-    if (!d.host) {
-      const loc = v.location || "";
-      const at = loc.indexOf("@"), colon = loc.indexOf(":");
-      if (at >= 0) d.user = loc.slice(0, at);
-      if (colon >= 0) d.path = loc.slice(colon + 1);
-      else d.path = v.path || "";
-    }
-  } else if (d.storage === "webdav") {
-    if (!d.url) d.url = v.location || "";
-  } else if (d.storage === "local") {
+    const known = knownOptionKeys(rc.kind);
+    d.options = (rc.options || [])
+      .filter(o => !known.includes(o.key))
+      .map(o => ({
+        key: o.key, origKey: o.key, secret: !!o.secret, has_value: !!o.has_value,
+        value: o.value
+      }));
+  } else if ((v.storage || "local") === "local") {
     d.path = v.path || v.location || "";
   }
   return d;
 }
-async function openTarget(mode, id) {
-  if (!rcloneRemotes.length) {
-    try { rcloneRemotes = await inv("rclone_remotes"); } catch (e) {}
-  }
+async function openTarget(id) {
+  await loadRcloneConfigs();
   modal = {
     kind: "target",
-    step: mode === "choice" ? "choice" : "form",
     mode: id ? "edit" : "new",
     data: targetToData(id ? targetById(id) : null)
   };
@@ -918,102 +952,131 @@ async function openJob(id, copy) {
   renderModal();
 }
 
+const STORAGE_TYPES = [
+  ["local", "Lokaler Ordner / Netzwerkpfad"],
+  ["s3", "S3-kompatibler Objektspeicher"],
+  ["sftp", "SFTP / SSH"],
+  ["webdav", "WebDAV"],
+  ["b2", "Backblaze B2"],
+  ["pcloud", "pCloud (Token)"],
+  ["other", "Anderer rclone-Typ …"]
+];
+function storageOptions(d) {
+  const cur = d.storage || "local";
+  const opts = STORAGE_TYPES.map(([v, l]) => `<option value="${v}" ${cur === v ? "selected" : ""}>${esc(l)}</option>`).join("");
+  return STORAGE_TYPES.some(([v]) => v === cur)
+    ? opts
+    : `<option value="${esc(cur)}" selected>${esc(cur)}</option>${opts}`;
+}
+
+function secretField(label, field, value, placeholder) {
+  return `<div class="field"><label>${esc(label)}</label>
+    <div style="display:flex;gap:8px">
+      <input type="password" data-mf="${field}" value="${esc(value)}" placeholder="${esc(placeholder || "")}" style="flex:1">
+      <button class="btn ghost sm" type="button" data-reveal="${field}">Anzeigen</button>
+    </div></div>`;
+}
+
 function storageFields(d) {
   if (d.storage === "local") {
-    return `<div class="field"><label>Speicherort</label>
+    return `<div class="field"><label>Ordner</label>
       <div style="display:flex;gap:8px"><input type="text" data-mf="path" value="${esc(d.path)}" placeholder="/mnt/backup/restic">
       <button class="btn ghost sm" type="button" data-pick-target-path>Durchsuchen</button></div>
-      <p class="hint" style="margin:5px 0 0">Lokaler Ordner, eingebundene Freigabe oder USB-Laufwerk.</p></div>`;
-  }
-  if (d.storage === "rclone") {
-    const opts = rcloneRemotes.map(r => `<option value="${esc(r)}" ${d.remote === r ? "selected" : ""}>${esc(r)}</option>`).join("");
-    return `<div class="fgrid">
-      <div class="field"><label>rclone-Remote</label>
-        <input type="text" data-mf="remote" value="${esc(d.remote)}" list="rclone-remotes" placeholder="pcloud:">
-        <datalist id="rclone-remotes">${opts}</datalist></div>
-      <div class="field"><label>Pfad im Remote</label><input type="text" data-mf="path" value="${esc(d.path)}" placeholder="backups/restic"></div>
-    </div>
-    <p class="hint" style="margin:0 0 12px">${rcloneRemotes.length ? `Bekannt: ${rcloneRemotes.map(esc).join(", ")}` : "Noch kein rclone-Remote gefunden. Richten Sie ihn mit <code>rclone config</code> ein."}</p>`;
+      <p class="hint" style="margin:5px 0 0">Lokaler Ordner, eingebundene Freigabe oder USB-Laufwerk. Wird als rclone-Alias gespeichert.</p></div>`;
   }
   if (d.storage === "s3") {
     return `<div class="fgrid">
-      <div class="field"><label>Bucket</label><input type="text" data-mf="bucket" value="${esc(d.bucket)}"></div>
-      <div class="field"><label>Pfad im Bucket</label><input type="text" data-mf="path" value="${esc(d.path)}" placeholder="backups/restic"></div>
+      <div class="field"><label>Provider</label><input type="text" data-mf="provider" value="${esc(d.provider)}" placeholder="Other / AWS / …"></div>
       <div class="field"><label>Endpunkt</label><input type="text" data-mf="endpoint" value="${esc(d.endpoint)}" placeholder="https://s3.example.com"></div>
       <div class="field"><label>Region</label><input type="text" data-mf="region" value="${esc(d.region)}" placeholder="us-east-1"></div>
       <div class="field"><label>Access Key</label><input type="text" data-mf="access_key_id" value="${esc(d.access_key_id)}"></div>
-      <div class="field"><label>Secret Key</label><input type="password" data-mf="secret_access_key" value="${esc(d.secret_access_key)}"></div>
+      ${secretField("Secret Key", "secret_access_key", d.secret_access_key, "")}
     </div>`;
   }
   if (d.storage === "sftp") {
     return `<div class="fgrid">
       <div class="field"><label>Server</label><input type="text" data-mf="host" value="${esc(d.host)}" placeholder="backup.example.com"></div>
+      <div class="field"><label>Port</label><input type="text" data-mf="port" value="${esc(d.port)}" placeholder="22"></div>
       <div class="field"><label>Benutzer</label><input type="text" data-mf="user" value="${esc(d.user)}"></div>
-      <div class="field"><label>Pfad</label><input type="text" data-mf="path" value="${esc(d.path)}" placeholder="/backups/restic"></div>
-      <div class="field"><label>SFTP-Passwort (rclone)</label><input type="password" data-mf="storage_password" value="${esc(d.storage_password)}"></div>
+      ${secretField("SFTP-Passwort", "storage_password", d.storage_password, "")}
       <div class="field"><label>Schlüsseldatei (optional)</label><input type="text" data-mf="key_file" value="${esc(d.key_file)}"></div>
     </div>`;
   }
   if (d.storage === "webdav") {
     return `<div class="fgrid">
       <div class="field"><label>WebDAV-Adresse</label><input type="text" data-mf="url" value="${esc(d.url)}" placeholder="https://cloud.example.com/remote.php/dav/files/user"></div>
-      <div class="field"><label>Pfad</label><input type="text" data-mf="path" value="${esc(d.path)}" placeholder="backups/restic"></div>
-      <div class="field"><label>Anbieter</label><input type="text" data-mf="vendor" value="${esc(d.vendor)}" placeholder="nextcloud / other"></div>
+      <div class="field"><label>Anbieter</label><input type="text" data-mf="vendor" value="${esc(d.vendor)}" placeholder="nextcloud / owncloud / other"></div>
       <div class="field"><label>Benutzer</label><input type="text" data-mf="user" value="${esc(d.user)}"></div>
-      <div class="field"><label>WebDAV-Passwort (rclone)</label><input type="password" data-mf="storage_password" value="${esc(d.storage_password)}"></div>
+      ${secretField("WebDAV-Passwort", "storage_password", d.storage_password, "")}
     </div>`;
   }
   if (d.storage === "b2") {
     return `<div class="fgrid">
-      <div class="field"><label>Bucket</label><input type="text" data-mf="bucket" value="${esc(d.bucket)}"></div>
-      <div class="field"><label>Pfad</label><input type="text" data-mf="path" value="${esc(d.path)}"></div>
       <div class="field"><label>Account-ID / Key-ID</label><input type="text" data-mf="account" value="${esc(d.account)}"></div>
-      <div class="field"><label>Application Key</label><input type="password" data-mf="secret_access_key" value="${esc(d.secret_access_key)}"></div>
+      ${secretField("Application Key", "secret_access_key", d.secret_access_key, "")}
+    </div>`;
+  }
+  if (d.storage === "pcloud") {
+    return `<div class="fgrid">
+      <div class="field" style="grid-column:1/-1"><label>pCloud-Token</label>
+        <div style="display:flex;gap:8px">
+          <input type="password" data-mf="token" value="${esc(d.token)}" placeholder="Token einfügen oder anmelden" style="flex:1">
+          <button class="btn ghost sm" type="button" data-reveal="token">Anzeigen</button>
+          <button class="btn ghost sm" type="button" data-auth="pcloud">Anmelden</button>
+        </div>
+        <p class="hint" style="margin:5px 0 0">Öffnet die pCloud-Anmeldung im Browser und übernimmt den Token. Der aktuelle Token steht im Feld.</p>
+      </div>
     </div>`;
   }
   return "";
 }
 
+function optionsEditorHtml(d) {
+  const rows = (d.options || []).map((o, i) => {
+    const readonly = o.origKey ? "readonly" : "";
+    const valueInput = o.secret
+      ? `<div style="display:flex;gap:6px"><input type="password" data-opt-value="${i}" value="${esc(o.value)}" placeholder="Wert" style="flex:1"><button class="btn ghost sm" type="button" data-opt-reveal="${i}">Anzeigen</button></div>`
+      : `<input type="text" data-opt-value="${i}" value="${esc(o.value)}" placeholder="Wert">`;
+    return `<div style="display:grid;grid-template-columns:minmax(110px,1fr) minmax(150px,2fr) auto;gap:8px;margin-bottom:8px">
+      <input type="text" data-opt-key="${i}" value="${esc(o.key)}" placeholder="Option" ${readonly}>
+      ${valueInput}
+      <button class="btn ghost sm" type="button" data-rm-opt="${i}" title="Option entfernen">✕</button>
+    </div>`;
+  }).join("");
+  return `<details style="margin:12px 0">
+    <summary style="cursor:pointer;color:var(--muted);font-size:12px">Weitere rclone-Optionen (rclone.conf)</summary>
+    <div style="margin-top:10px">
+      ${rows || '<div class="hint" style="margin-bottom:8px">Keine weiteren Optionen gesetzt.</div>'}
+      <button class="btn ghost sm" type="button" data-add-opt>Option hinzufügen</button>
+    </div>
+  </details>`;
+}
+
 function targetFormHtml(d) {
   const editing = !!d.id;
-  if (editing && d.remote) {
-    const local = d.storage === "local";
-    return `
-    <div class="modal-body">
-      <p class="subtitle">Dieses Ziel ist ein rclone-Remote. ${local ? "Der Ordner ist als rclone-Alias hinterlegt." : "Adresse und Zugangsdaten werden von rclone verwaltet."}</p>
-      <div class="fgrid">
-        <div class="field"><label>rclone-Remote</label><input type="text" value="${esc(d.remote)}" readonly></div>
-        <div class="field"><label>Backend</label><input type="text" value="${esc(d.storage)}" readonly></div>
-      </div>
-      ${local ? `<div class="field"><label>Ordner</label><input type="text" data-mf="path" value="${esc(d.path)}"></div>` : ""}
-      <div class="notice">Name und Beschreibung gehören zu rclone und stehen nicht in der TOML. Ändern mit <span class="mono">rclone config update ${esc(d.remote)}</span> bzw. <span class="mono">rclone config</span>.</div>
-      <div class="result" id="modal-result"></div>
-    </div>
-    <div class="modal-foot">
-      <button class="btn ghost" data-close>Abbrechen</button>
-      <div class="grow"></div>
-      <button class="btn" id="save-target">Ziel speichern</button>
-    </div>`;
-  }
+  const editingRemote = editing && !!d.remote;
   return `
   <div class="modal-body">
-    <p class="subtitle">Vorhandene rclone-Remotes (z. B. pCloud) erscheinen automatisch als Ziele. Hier kann ein neues rclone-Remote in der rclone-Konfiguration angelegt oder ein lokaler Ordner als Ziel verwendet werden.</p>
+    <p class="subtitle">${editingRemote
+      ? "Dieses Ziel ist ein rclone-Remote. Änderungen werden direkt in die rclone-Konfiguration geschrieben."
+      : "Legen Sie ein Ziel an – die Verbindungsdaten werden in der rclone-Konfiguration gespeichert."}</p>
     <div class="fgrid">
-      <div class="field"><label>Zielname</label><input type="text" data-mf="name" value="${esc(d.name)}" placeholder="z. B. pCloud"></div>
-      <div class="field"><label>Speichertyp</label><select data-mf="storage">
-        <option value="local" ${d.storage === "local" ? "selected" : ""}>Lokaler Ordner / Netzwerkpfad</option>
-        <option value="s3" ${d.storage === "s3" ? "selected" : ""}>S3-kompatibler Objektspeicher</option>
-        <option value="sftp" ${d.storage === "sftp" ? "selected" : ""}>SFTP / SSH</option>
-        <option value="webdav" ${d.storage === "webdav" ? "selected" : ""}>WebDAV</option>
-        <option value="b2" ${d.storage === "b2" ? "selected" : ""}>Backblaze B2</option>
-      </select></div>
+      <div class="field"><label>Zielname</label><input type="text" data-mf="name" value="${esc(d.name)}" placeholder="z. B. pCloud" ${editingRemote ? "readonly" : ""}></div>
+      ${editingRemote
+        ? `<div class="field"><label>rclone-Remote</label><input type="text" value="${esc(d.remote)}:" readonly></div>
+           <div class="field"><label>rclone-Typ</label><input type="text" value="${esc(d.rclone_type || d.storage)}" readonly></div>`
+        : `<div class="field"><label>Speichertyp</label><select data-mf="storage">${storageOptions(d)}</select></div>
+           ${d.storage === "other" ? `<div class="field"><label>rclone-Typ</label><input type="text" data-mf="rclone_type" value="${esc(d.rclone_type)}" placeholder="z. B. drive"></div>
+           <div class="field"><label>OAuth</label><button class="btn ghost sm" type="button" data-auth-generic>Im Browser anmelden</button></div>` : ""}`}
     </div>
     ${storageFields(d)}
-    <div class="notice">Für pCloud & Co.: einmal <span class="mono">rclone config</span> ausführen – das Remote erscheint danach automatisch als Ziel. Lokale Ordner werden als rclone-Alias angelegt. Ziele speichern kein restic-Passwort.</div>
+    ${d.storage === "local" ? "" : optionsEditorHtml(d)}
+    <div class="notice">Zugangsdaten und Optionen stehen in <span class="mono">~/.config/rclone/rclone.conf</span>. Backsync liest und schreibt sie über rclone. Passwörter/Tokens stehen als Passwortfeld mit Anzeigen-Schaltfläche bereit und werden beim Speichern wieder verdeckt abgelegt; Ziele speichern kein restic-Passwort.</div>
     <div class="result" id="modal-result"></div>
   </div>
   <div class="modal-foot">
     <button class="btn ghost" data-close>Abbrechen</button>
+    ${editingRemote ? `<button class="btn danger" id="delete-target">Ziel löschen</button>` : ""}
     <div class="grow"></div>
     <button class="btn" id="save-target">${editing ? "Ziel speichern" : "Ziel erstellen"}</button>
   </div>`;
@@ -1108,15 +1171,7 @@ function renderModal() {
   if (!root) return;
   if (!modal) { root.innerHTML = ""; return; }
   let inner = "";
-  if (modal.kind === "target" && modal.step === "choice") {
-    inner = `<div class="modal-head"><h3>Ziel hinzufügen</h3><button class="icon-btn" data-close>✕</button></div>
-      <div class="modal-body">
-        <div class="choice-grid">
-          <button class="choice" data-target-choice="new"><b>Neues Ziel erstellen</b><span>Lokalen Ordner oder Remote-Speicher als Ziel anlegen.</span></button>
-          <button class="choice" data-target-choice="connect"><b>Vorhandenes rclone-Remote verbinden</b><span>Ein bereits in rclone eingerichtetes Remote als Ziel verwenden.</span></button>
-        </div>
-      </div>`;
-  } else if (modal.kind === "target") {
+  if (modal.kind === "target") {
     inner = `<div class="modal-head"><h3>${modal.mode === "edit" ? "Ziel bearbeiten" : "Neues Ziel erstellen"}</h3><button class="icon-btn" data-close>✕</button></div>
       ${targetFormHtml(modal.data)}`;
   } else if (modal.kind === "job") {
@@ -1163,13 +1218,40 @@ function modalFail(e) {
 async function saveTargetModal() {
   const d = modal.data;
   if (!d.name.trim()) return modalFail("Bitte einen Namen eingeben");
+  if (!d.id && d.storage === "other" && !String(d.rclone_type || "").trim()) {
+    return modalFail("Bitte einen rclone-Typ angeben");
+  }
+  const options = {};
+  const unset = [...(d.unset || [])];
+  for (const o of (d.options || [])) {
+    const key = String(o.key || "").trim();
+    const val = String(o.value ?? "");
+    if (!key) continue;
+    if (val.trim() === "") {
+      if (o.origKey) unset.push(o.origKey);
+    } else {
+      options[key] = val;
+    }
+  }
   const btn = $("save-target"); if (btn) { btn.disabled = true; btn.textContent = "speichere …"; }
   try {
-    const payload = { ...d };
+    const payload = {
+      id: d.id || "", name: d.name.trim(), description: d.description || "",
+      storage: d.storage || "local", rclone_type: d.rclone_type || "",
+      enabled: !!d.enabled, path: d.path || "", remote: d.remote || "",
+      provider: d.provider || "", bucket: d.bucket || "",
+      endpoint: d.endpoint || "", region: d.region || "",
+      access_key_id: d.access_key_id || "", secret_access_key: d.secret_access_key || "",
+      host: d.host || "", port: d.port || "", user: d.user || "",
+      storage_password: d.storage_password || "", key_file: d.key_file || "",
+      url: d.url || "", vendor: d.vendor || "", account: d.account || "",
+      token: d.token || "", options, unset
+    };
     const res = await inv("target_save", { input: payload });
     delete res.saved_target;
     cfg = res;
-    delete modal.data.secret_access_key; delete modal.data.storage_password;
+    d.secret_access_key = ""; d.storage_password = ""; d.token = "";
+    await loadRcloneConfigs();
     toast(d.id ? "Ziel gespeichert" : "Ziel erstellt");
     closeModal();
     render();
@@ -1215,13 +1297,6 @@ function wireModal() {
   root.querySelectorAll("[data-close]").forEach(b => b.onclick = closeModal);
   const back = root.querySelector("[data-backdrop]");
   if (back) back.onclick = (e) => { if (e.target === back) closeModal(); };
-  root.querySelectorAll("[data-target-choice]").forEach(b => b.onclick = () => {
-    const choice = b.dataset.targetChoice;
-    modal.step = "form";
-    modal.mode = choice === "connect" ? "connect" : "new";
-    if (choice === "connect") modal.data.storage = "rclone";
-    renderModal();
-  });
   root.querySelectorAll("[data-mf]").forEach(el => {
     const f = el.dataset.mf;
     const update = () => {
@@ -1234,9 +1309,87 @@ function wireModal() {
     el.oninput = update;
     el.onchange = () => {
       update();
-      if (f === "storage" || f === "schedule_kind" || f === "retention_mode") renderModal();
+      if (f === "storage") {
+        if (modal.kind === "target" && !modal.data.id) {
+          modal.data.options = [];
+          modal.data.unset = [];
+          modal.data.rclone_type = "";
+        }
+        renderModal();
+        return;
+      }
+      if (f === "schedule_kind" || f === "retention_mode") renderModal();
     };
   });
+  root.querySelectorAll("[data-opt-key]").forEach(el => {
+    const i = Number(el.dataset.optKey);
+    el.oninput = () => { modal.data.options[i].key = el.value; };
+  });
+  root.querySelectorAll("[data-opt-value]").forEach(el => {
+    const i = Number(el.dataset.optValue);
+    el.oninput = () => {
+      modal.data.options[i].value = el.value;
+      if (el.value !== "") modal.data.options[i].has_value = true;
+    };
+  });
+  root.querySelectorAll("[data-reveal]").forEach(b => b.onclick = () => {
+    const input = root.querySelector(`[data-mf="${b.dataset.reveal}"]`);
+    if (!input) return;
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    b.textContent = show ? "Verbergen" : "Anzeigen";
+  });
+  root.querySelectorAll("[data-opt-reveal]").forEach(b => b.onclick = () => {
+    const input = root.querySelector(`[data-opt-value="${b.dataset.optReveal}"]`);
+    if (!input) return;
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    b.textContent = show ? "Verbergen" : "Anzeigen";
+  });
+  root.querySelectorAll("[data-add-opt]").forEach(b => b.onclick = () => {
+    modal.data.options.push({ key: "", origKey: "", value: "", secret: false, has_value: false });
+    renderModal();
+  });
+  root.querySelectorAll("[data-rm-opt]").forEach(b => b.onclick = () => {
+    const i = Number(b.dataset.rmOpt);
+    const o = modal.data.options[i];
+    if (o && o.origKey && modal.data.id) modal.data.unset.push(o.origKey);
+    modal.data.options.splice(i, 1);
+    renderModal();
+  });
+  const startAuth = async (provider, generic) => {
+    const slot = $("modal-result");
+    if (slot) slot.innerHTML = '<span class="live">Warte auf Anmeldung im Browser …</span>';
+    try {
+      const token = await inv("rclone_authorize", { provider });
+      if (generic) {
+        let row = (modal.data.options || []).find(o => o.key === "token");
+        if (!row) {
+          row = { key: "token", origKey: "", value: "", secret: true, has_value: true };
+          modal.data.options.push(row);
+        }
+        row.value = token;
+        row.secret = true;
+        row.has_value = true;
+      } else {
+        modal.data.token = token;
+      }
+      renderModal();
+      const s = $("modal-result");
+      if (s) s.innerHTML = '<div class="oktext">Anmeldung übernommen.</div>';
+    } catch (e) {
+      const s = $("modal-result");
+      if (s) s.innerHTML = `<div class="badtext">${esc(String(e))}</div>`;
+      else toast(String(e), true);
+    }
+  };
+  root.querySelectorAll("[data-auth]").forEach(b => b.onclick = () => startAuth(b.dataset.auth, false));
+  const authGeneric = root.querySelector("[data-auth-generic]");
+  if (authGeneric) authGeneric.onclick = () => {
+    const provider = String(modal.data.rclone_type || "").trim();
+    if (!provider) return modalFail("Bitte zuerst einen rclone-Typ angeben");
+    startAuth(provider, true);
+  };
   root.querySelectorAll("[data-rm-source]").forEach(b => b.onclick = () => {
     modal.data.paths.splice(Number(b.dataset.rmSource), 1);
     renderModal();
@@ -1266,6 +1419,17 @@ function wireModal() {
     } catch (e) { if (slot) slot.innerHTML = `<div class="badtext">${esc(String(e))}</div>`; }
   });
   const sv = $("save-target"); if (sv) sv.onclick = saveTargetModal;
+  const dt = $("delete-target"); if (dt) dt.onclick = async () => {
+    if (!confirm("Dieses Ziel aus Backsync und der rclone-Konfiguration entfernen? Die Daten auf dem Ziel bleiben erhalten.")) return;
+    dt.disabled = true;
+    try {
+      cfg = await inv("target_remove", { id: modal.data.id });
+      await loadRcloneConfigs();
+      toast("Ziel entfernt");
+      closeModal();
+      render();
+    } catch (e) { dt.disabled = false; modalFail(e); }
+  };
   const sj = $("save-job"); if (sj) sj.onclick = saveJobModal;
   const imp = $("do-import"); if (imp) imp.onclick = async () => {
     const slot = $("modal-result");
@@ -1708,7 +1872,7 @@ function wire() {
 
   const save = $("save"); if (save) save.onclick = () => saveCfg();
   const nr = $("new-restic"); if (nr) nr.onclick = () => openJob();
-  const nv = $("new-target"); if (nv) nv.onclick = () => openTarget("form");
+  const nv = $("new-target"); if (nv) nv.onclick = () => openTarget();
   const imp = $("import-system"); if (imp) imp.onclick = async () => {
     try {
       await loadCfg();
@@ -1724,11 +1888,16 @@ function wire() {
     try { cfg = await inv("job_remove", { id: b.dataset.delJob }); toast("Auftrag gelöscht"); render(); }
     catch (e) { toast(String(e), true); }
   });
-  document.querySelectorAll("[data-edit-target]").forEach(b => b.onclick = () => openTarget("form", b.dataset.editTarget));
+  document.querySelectorAll("[data-edit-target]").forEach(b => b.onclick = () => openTarget(b.dataset.editTarget));
   document.querySelectorAll("[data-del-target]").forEach(b => b.onclick = async () => {
     const id = b.dataset.delTarget;
-    if (!confirm("Dieses Ziel entfernen? Die Daten auf dem Ziel werden nicht gelöscht.")) return;
-    try { cfg = await inv("target_remove", { id }); toast("Ziel entfernt"); render(); }
+    if (!confirm("Dieses Ziel aus Backsync und der rclone-Konfiguration entfernen? Die Daten auf dem Ziel bleiben erhalten.")) return;
+    try {
+      cfg = await inv("target_remove", { id });
+      await loadRcloneConfigs();
+      toast("Ziel entfernt");
+      render();
+    }
     catch (e) { toast(String(e), true); }
   });
   const ns = $("new-sync"); if (ns) ns.onclick = () => {
@@ -1967,7 +2136,7 @@ async function tickFull() {
 async function boot() {
   nav();
   try { cfg = await inv("config_get"); } catch (e) { cfg = { settings: {}, target: [], restic: [], sync: [] }; }
-  try { rcloneRemotes = await inv("rclone_remotes"); } catch (e) { rcloneRemotes = []; }
+  await loadRcloneConfigs();
   await loadFast();
   wasActive = activeKeys(st);
   render();
