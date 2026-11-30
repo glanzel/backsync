@@ -34,8 +34,8 @@ vorhandene restic-/rclone-/cron-Konfigurationen wieder ein.
 
 ## Download und Installation
 
-Ein Distributionspaket gibt es noch nicht, Backsync wird aus dem Quellcode
-gebaut.
+Ein Distributionspaket gibt es noch nicht. Ein fertiges Linux-x86_64-Binary
+liegt in [`dist/`](dist/), alternativ wird Backsync aus dem Quellcode gebaut.
 
 ### 1. Voraussetzungen
 
@@ -64,6 +64,12 @@ git clone https://github.com/glanzel/backsync.git
 cd backsync
 
 ./install.sh
+```
+
+Oder direkt mit dem hinterlegten Binary:
+
+```bash
+./dist/backsync-linux-x86_64 install
 ```
 
 Nur das Binary kopieren:
@@ -445,6 +451,7 @@ Timer werden aktiviert (`enable --now`), Dienste laufen als `oneshot` mit
 | `src/main.rs` | Tauri-Commands, Tray, IPC und CLI |
 | `ui/index.html` | Oberfläche (HTML/CSS/JS, kein Bundler) |
 | `install.sh` | bauen und installieren in einem Schritt |
+| `dist/` | fertiges Linux-x86_64-Binary samt Prüfsumme |
 
 Das Fenster startet unsichtbar und zeigt sich nach dem ersten Render;
 `WEBKIT_DISABLE_DMABUF_RENDERER=1` verhindert weiße Flächen auf NVIDIA/X11.

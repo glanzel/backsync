@@ -33,7 +33,8 @@ restic/rclone/cron setups back in.
 
 ## Download & install
 
-There is no distro package yet, so Backsync is built from source.
+There is no distro package yet. A prebuilt Linux x86_64 binary lives in
+[`dist/`](dist/), and Backsync can also be built from source.
 
 ### 1. Prerequisites
 
@@ -62,6 +63,12 @@ git clone https://github.com/glanzel/backsync.git
 cd backsync
 
 ./install.sh
+```
+
+Or use the prebuilt binary directly:
+
+```bash
+./dist/backsync-linux-x86_64 install
 ```
 
 If you only want the binary:
@@ -432,6 +439,7 @@ Timers are enabled with `enable --now`; services run as `oneshot` with
 | `src/main.rs` | Tauri commands, tray, IPC, and CLI |
 | `ui/index.html` | user interface (HTML/CSS/JS, no bundler) |
 | `install.sh` | build and install in one step |
+| `dist/` | prebuilt Linux x86_64 binary and checksum |
 
 The window starts hidden and shows itself after the first render;
 `WEBKIT_DISABLE_DMABUF_RENDERER=1` prevents white areas on NVIDIA/X11.
