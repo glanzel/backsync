@@ -3,6 +3,7 @@
 mod config;
 mod cron;
 mod exec;
+mod install;
 mod runner;
 mod schedule;
 mod status;
@@ -13,10 +14,20 @@ mod watch;
 use config::Config;
 use serde::Serialize;
 use std::env;
+use std::io::{BufRead, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
+
+/// Beim Start über den Autostart soll nur das Tray-Symbol erscheinen.
+static START_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Nur mit erfolgreich angelegtem Tray wird das Schließen des Fensters
+/// abgefangen und die App bleibt im Hintergrund.
+static TRAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize)]
 struct RestoreResult {
@@ -48,7 +59,9 @@ async fn refresh() -> status::Status {
 
 #[tauri::command]
 fn ready(window: tauri::WebviewWindow) {
-    let _ = window.show();
+    if !START_HIDDEN.load(Ordering::Relaxed) {
+        let _ = window.show();
+    }
 }
 
 #[tauri::command]
@@ -684,6 +697,30 @@ fn instance_lock_path() -> std::path::PathBuf {
     config::state_dir(&config::load()).join(".ui.lock")
 }
 
+/// Prüft, ob hinter einer PID wirklich noch diese App steckt. Der Name kann
+/// je nach Aufruf (`backsync`, `backsync-linux-x86_64`, …) variieren.
+fn running_backsync(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
+    let status = std::fs::read_to_string(format!("/proc/{}/status", pid)).unwrap_or_default();
+    if status
+        .lines()
+        .any(|l| l.starts_with("State:") && l.contains('Z'))
+    {
+        return false;
+    }
+    let comm = std::fs::read_to_string(format!("/proc/{}/comm", pid)).unwrap_or_default();
+    if comm.trim().starts_with("backsync") {
+        return true;
+    }
+    std::fs::read_link(format!("/proc/{}/exe", pid))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .map(|n| n.starts_with("backsync"))
+        .unwrap_or(false)
+}
+
 fn single_instance() -> Option<std::fs::File> {
     use std::io::Write;
     let path = instance_lock_path();
@@ -692,11 +729,7 @@ fn single_instance() -> Option<std::fs::File> {
     }
     if let Ok(pid) = std::fs::read_to_string(&path) {
         if let Ok(pid) = pid.trim().parse::<u32>() {
-            let comm = std::fs::read_to_string(format!("/proc/{}/comm", pid))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if pid != std::process::id() && comm == "backsync" {
+            if running_backsync(pid) {
                 return None;
             }
         }
@@ -715,7 +748,46 @@ fn cli() -> Option<i32> {
     if args.is_empty() || args[0] == "ui" {
         return None;
     }
+    if matches!(args[0].as_str(), "--tray" | "tray" | "--hidden") {
+        START_HIDDEN.store(true, Ordering::Relaxed);
+        return None;
+    }
     match args[0].as_str() {
+        "install" => {
+            let autostart = !args.iter().any(|a| a == "--no-autostart");
+            let start = !args.iter().any(|a| a == "--no-start");
+            match install::install(&config::load(), autostart, start) {
+                Ok(list) => {
+                    for line in list {
+                        println!("{}", line);
+                    }
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    Some(2)
+                }
+            }
+        }
+        "uninstall" => {
+            let _ = ipc_send("quit");
+            match install::uninstall(&config::load()) {
+                Ok(list) => {
+                    for line in list {
+                        println!("{}", line);
+                    }
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    Some(2)
+                }
+            }
+        }
+        "version" | "--version" | "-V" => {
+            println!("backsync {}", env!("CARGO_PKG_VERSION"));
+            Some(0)
+        }
         "--print" | "status" => {
             let wait = args.iter().any(|a| a == "--full");
             let s = if wait {
@@ -1067,8 +1139,12 @@ fn cli() -> Option<i32> {
         "-h" | "--help" | "help" => {
             println!(
                 "backsync – Backup- und Sync-Verwaltung\n\n\
-                 Aufruf ohne Argumente startet die Oberfläche.\n\n\
+                 Aufruf ohne Argumente startet die Oberfläche,\n\
+                 --tray startet nur das Symbol in der Leiste.\n\n\
                  Befehle:\n\
+                   install [--no-autostart] [--no-start]   Programm, Menü, Autostart, Units\n\
+                   uninstall                    Autostart, Menü und Units entfernen\n\
+                   version                      Version anzeigen\n\
                    status [--full]              Status als JSON\n\
                    list                         Tresore und Jobs\n\
                    config                       Konfiguration als JSON\n\
@@ -1102,11 +1178,164 @@ fn cli() -> Option<i32> {
     }
 }
 
+fn show_main(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+    let show = MenuItem::with_id(app, "show", "Fenster öffnen", true, None::<&str>)?;
+    let backup = MenuItem::with_id(app, "backup", "Backups jetzt starten", true, None::<&str>)?;
+    let sync = MenuItem::with_id(app, "sync", "Sync jetzt starten", true, None::<&str>)?;
+    let watchdog = MenuItem::with_id(app, "watchdog", "Wächter prüfen", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Beenden", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(
+        app,
+        &[&show, &sep1, &backup, &sync, &watchdog, &sep2, &quit],
+    )?;
+
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
+    tauri::tray::TrayIconBuilder::with_id("main")
+        .icon(icon)
+        .tooltip("Backsync")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main(app),
+            "backup" => start_jobs_async("restic"),
+            "sync" => start_jobs_async("sync"),
+            "watchdog" => start_watchdog_async(),
+            "quit" => {
+                TRAY_ACTIVE.store(false, Ordering::Relaxed);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .build(app)?;
+
+    TRAY_ACTIVE.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Startet alle aktiven Jobs einer Art. Sind die systemd-Units installiert,
+/// übernimmt systemd den Lauf; sonst läuft der Job direkt im Hintergrund.
+fn start_jobs_async(kind: &'static str) {
+    thread::spawn(move || {
+        let cfg = config::load();
+        let mut targets: Vec<(String, String, bool)> = Vec::new();
+        if kind == "restic" {
+            for job in cfg.restic_jobs.iter().filter(|j| j.enabled) {
+                let unit = config::restic_unit(job);
+                let installed = units::is_installed(&unit);
+                targets.push((job.id.clone(), unit, installed));
+            }
+        } else {
+            for job in cfg.sync_jobs.iter().filter(|j| j.enabled) {
+                let unit = config::sync_unit(job);
+                let installed = units::is_installed(&unit);
+                targets.push((job.id.clone(), unit, installed));
+            }
+        }
+
+        for (id, unit, installed) in targets {
+            if installed {
+                let _ = Command::new("systemctl")
+                    .args(["--user", "start", "--no-block", &unit])
+                    .env("PATH", exec::path_env())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            } else {
+                let _ = runner::run_job_by_id(&cfg, kind, &id);
+            }
+        }
+    });
+}
+
+fn start_watchdog_async() {
+    thread::spawn(|| {
+        let _ = runner::run_watchdog(&config::load());
+    });
+}
+
+fn ipc_path() -> std::path::PathBuf {
+    config::state_dir(&config::load()).join(".ui.sock")
+}
+
+fn ipc_send(msg: &str) -> bool {
+    let path = ipc_path();
+    for _ in 0..20 {
+        if let Ok(mut stream) = UnixStream::connect(&path) {
+            if writeln!(stream, "{}", msg).is_ok() && stream.flush().is_ok() {
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// Kleiner Steuerkanal, damit ein zweiter Aufruf das bereits laufende
+/// Tray-Fenster öffnet bzw. die Instanz beenden kann.
+fn start_ipc_server(app: tauri::AppHandle) {
+    let path = ipc_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("IPC-Socket {}: {}", path.display(), e);
+            return;
+        }
+    };
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let msg = {
+                let mut reader = std::io::BufReader::new(&stream);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                line.trim().to_string()
+            };
+            match msg.as_str() {
+                "show" => show_main(&app),
+                "quit" => {
+                    TRAY_ACTIVE.store(false, Ordering::Relaxed);
+                    app.exit(0);
+                    return;
+                }
+                "ping" => {
+                    let _ = stream.write_all(b"ok\n");
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
 fn run_ui() {
     let _instance = match single_instance() {
         Some(f) => f,
         None => {
-            focus_existing();
+            if !ipc_send("show") {
+                focus_existing();
+            }
             return;
         }
     };
@@ -1118,15 +1347,30 @@ fn run_ui() {
     tauri::Builder::default()
         .setup(|app| {
             use tauri::Manager;
-            let window = app.get_webview_window("main");
+            if setup_tray(app.handle()).is_err() {
+                // Ohne Tray darf ein verborgener Start nicht ohne Fenster enden.
+                START_HIDDEN.store(false, Ordering::Relaxed);
+            }
+            start_ipc_server(app.handle().clone());
             watch::start(app.handle().clone());
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(1500));
-                if let Some(w) = window {
-                    let _ = w.show();
-                }
-            });
+            if !START_HIDDEN.load(Ordering::Relaxed) {
+                let window = app.get_webview_window("main");
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(1500));
+                    if let Some(w) = window {
+                        let _ = w.show();
+                    }
+                });
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if TRAY_ACTIVE.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             status,

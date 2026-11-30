@@ -29,11 +29,13 @@ vorhandene restic-/rclone-/cron-Konfigurationen wieder ein.
 - **Import**: rclone-Remotes, fremde restic-/rclone-Cronzeilen und
   systemd-Timer werden erkannt und können als deaktivierte Ziele/Aufträge
   übernommen werden
+- **Tray-Symbol** mit Schnellzugriff; die Installation richtet den Autostart ein
 - Funktioniert vollständig **ohne Oberfläche** (`backsync run …`)
 
 ## Download und Installation
 
-Fertige Pakete gibt es noch nicht, Backsync wird aus dem Quellcode gebaut.
+Ein Distributionspaket gibt es noch nicht, Backsync wird aus dem Quellcode
+gebaut.
 
 ### 1. Voraussetzungen
 
@@ -41,29 +43,39 @@ Rust (über [rustup](https://rustup.rs/)) und die GTK-/WebKit-Entwicklungspakete
 
 ```bash
 sudo apt install build-essential pkg-config \
-  libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev
+  libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+  libayatana-appindicator3-dev
 ```
 
 Die Werkzeuge, die Backsync zur Laufzeit aufruft:
 
 ```bash
-sudo apt install restic rclone cron zenity    # zenity nur für die Ordnerauswahl
+sudo apt install restic rclone cron zenity \
+  libayatana-appindicator3-1              # Tray-Symbol; zenity nur für die Ordnerauswahl
 ```
 
 ### 2. Bauen und installieren
+
+Der Installer baut Backsync, kopiert es nach `~/.local/bin/backsync` und
+richtet Menüeintrag, Tray-Autostart, Symbol und Zeitpläne ein:
 
 ```bash
 git clone https://github.com/glanzel/backsync.git
 cd backsync
 
-cargo build --release
+./install.sh
+```
 
+Nur das Binary kopieren:
+
+```bash
+cargo build --release
 mkdir -p ~/.local/bin
 cp target/release/backsync ~/.local/bin/
 ```
 
-`~/.local/bin` muss im `PATH` liegen. Das Binary ist eigenständig – außer dem
-Kopieren ist keine Installation nötig.
+`~/.local/bin` muss im `PATH` liegen. Erst `backsync install` verdrahtet den
+Tray-Autostart; reines Kopieren des Binaries genügt dafür nicht.
 
 ### 3. Erster Start
 
@@ -333,6 +345,11 @@ Snapshot-Verläufe möchte, legt dafür zwei Jobs an.
 
 ```
 backsync                                    # Oberfläche starten
+backsync --tray                             # nur das Tray-Symbol starten
+backsync install                            # Binary, Menü, Tray-Autostart und Zeitplan einrichten
+backsync install --no-autostart --no-start  # ohne Login-Start / sofortiges Tray
+backsync uninstall                          # Autostart, Menü, Symbol und Zeitpläne entfernen
+backsync version                            # Version anzeigen
 backsync list                               # konfigurierte Ziele und Jobs
 backsync config                             # vollständige Konfiguration als JSON
 backsync add-path dokumente ~/fotos         # Ordner hinzufügen (landet in der TOML)
@@ -368,6 +385,36 @@ Altinstallation zusätzlich aus `~/.local/state/restic/backup.log` und
 Mit `BACKSYNC_RESTIC` lässt sich ein restic-Binary angeben, das nicht im `PATH`
 liegt (die Einstellung `binary` in der TOML hat Vorrang).
 
+## Tray und Autostart
+
+Beim Start legt Backsync ein Symbol im System-Tray an (AppIndicator /
+StatusNotifierItem). Das Menü bietet *Fenster öffnen*, *Backups jetzt starten*,
+*Sync jetzt starten*, *Wächter prüfen* und *Beenden*. Das Schließen des Fensters
+beendet die App nicht, sondern blendet sie nur aus; beendet wird über das
+Tray-Menü. Ein zweiter Aufruf von `backsync` holt das laufende Fenster wieder
+nach vorn, statt eine zweite Instanz zu starten.
+
+`backsync install` richtet alles für den aktuellen Benutzer ein:
+
+```
+~/.local/bin/backsync
+~/.local/share/applications/backsync.desktop
+~/.config/autostart/backsync.desktop
+~/.local/share/icons/hicolor/128x128/apps/backsync.png
+~/.config/systemd/user/backsync-*.{service,timer}   # nur mit scheduler = "systemd"
+```
+
+Der Autostart startet `backsync --tray`, also nur das Symbol, ohne Fenster. Das
+funktioniert über die XDG-Autostart-Spezifikation in GNOME, KDE, XFCE, Cinnamon,
+MATE, LXQt und den meisten anderen Desktops. Unter Ubuntu ist die nötige
+AppIndicator-Erweiterung bereits aktiv; bei Fedora/GNOME muss sie ggf. als
+`gnome-shell-extension-appindicator` aktiviert werden.
+
+`backsync install --no-autostart` lässt den Login-Start weg, `--no-start`
+startet das Tray nach der Installation nicht sofort. `backsync uninstall`
+entfernt Autostart, Menüeintrag, Symbol und Zeitpläne; Programm und
+Konfiguration bleiben erhalten.
+
 ## systemd-Units
 
 `backsync apply` erzeugt mit `scheduler = "systemd"` pro aktivem Job:
@@ -394,8 +441,10 @@ Timer werden aktiviert (`enable --now`), Dienste laufen als `oneshot` mit
 | `src/runner.rs` | restic/rclone aufrufen, Wächter, Restore |
 | `src/status.rs` | Status für Oberfläche und CLI (mit Cache) |
 | `src/units.rs` | systemd-Units aus der Konfiguration erzeugen |
-| `src/main.rs` | Tauri-Commands und CLI |
+| `src/install.rs` | Menüeintrag, Tray-Autostart, Symbol, Benutzerinstallation |
+| `src/main.rs` | Tauri-Commands, Tray, IPC und CLI |
 | `ui/index.html` | Oberfläche (HTML/CSS/JS, kein Bundler) |
+| `install.sh` | bauen und installieren in einem Schritt |
 
 Das Fenster startet unsichtbar und zeigt sich nach dem ersten Render;
 `WEBKIT_DISABLE_DMABUF_RENDERER=1` verhindert weiße Flächen auf NVIDIA/X11.
