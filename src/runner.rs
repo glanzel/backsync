@@ -1,6 +1,10 @@
 use crate::config::{self, Config, ResticJob, SyncJob};
 use crate::exec::{self, Output};
+use notify_debouncer_full::notify::{self, EventKind, RecursiveMode};
+use notify_debouncer_full::{new_debouncer, DebounceEventResult};
 use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 pub fn job_key(kind: &str, id: &str) -> String {
@@ -340,6 +344,174 @@ pub fn run_sync_job(cfg: &Config, job: &SyncJob) -> Result<i32, String> {
         &log,
         Some(&key),
     )
+}
+
+fn parse_watch_duration(s: &str, fallback: Duration) -> Duration {
+    let duration = parse_duration(s, fallback);
+    if duration < Duration::from_secs(1) {
+        Duration::from_secs(1)
+    } else {
+        duration
+    }
+}
+
+fn relevant_event(event: &notify_debouncer_full::DebouncedEvent) -> bool {
+    !matches!(event.event.kind, EventKind::Access(_) | EventKind::Other)
+}
+
+fn is_watch_limit_error(error: &notify::Error) -> bool {
+    match &error.kind {
+        notify::ErrorKind::MaxFilesWatch => true,
+        notify::ErrorKind::Io(io) => io.raw_os_error() == Some(28),
+        _ => false,
+    }
+}
+
+fn run_watch_sync(cfg: &Config, job: &SyncJob) -> Result<i32, String> {
+    for attempt in 1..=3 {
+        match run_sync_job(cfg, job) {
+            Ok(code) => return Ok(code),
+            Err(e) if e.contains("läuft bereits") => {
+                if attempt < 3 {
+                    eprintln!("{} (warte auf laufenden Abgleich)", e);
+                    thread::sleep(Duration::from_secs(5));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err("Abgleich läuft bereits seit längerem; nächster Versuch beim nächsten Ereignis".into())
+}
+
+fn initial_sync(cfg: &Config, job: &SyncJob) {
+    println!("Startabgleich: {}", job.name);
+    match run_watch_sync(cfg, job) {
+        Ok(0) => println!("Startabgleich OK"),
+        Ok(code) => eprintln!("Startabgleich: rclone endete mit Code {}", code),
+        Err(e) => eprintln!("Startabgleich: {}", e),
+    }
+}
+
+fn interval_watch(cfg: &Config, job: &SyncJob) -> Result<i32, String> {
+    let mut interval = parse_duration(&job.schedule, Duration::from_secs(6 * 3600));
+    if interval < Duration::from_secs(60) {
+        interval = Duration::from_secs(60);
+    }
+    println!(
+        "Fallback: periodischer Abgleich alle {} s",
+        interval.as_secs()
+    );
+    loop {
+        if let Err(e) = run_watch_sync(cfg, job) {
+            eprintln!("Sync: {}", e);
+        }
+        thread::sleep(interval);
+    }
+}
+
+fn watch_fallback(
+    cfg: &Config,
+    job: &SyncJob,
+    source: &str,
+    error: &notify::Error,
+) -> Result<i32, String> {
+    let watches = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+        .unwrap_or_else(|_| "?".into());
+    let msg = format!(
+        "inotify-Watch für {} nicht möglich: {}\n\
+         Erhöhe fs.inotify.max_user_watches (aktuell {}).",
+        source,
+        error,
+        watches.trim()
+    );
+    eprintln!("{}", msg);
+    let _ = exec::run(
+        "notify-send",
+        &[
+            "-u",
+            "critical",
+            "-a",
+            "Backsync",
+            "Sync-Wächter",
+            &msg,
+        ],
+        &[],
+        Duration::from_secs(10),
+    );
+
+    match job.watch_fallback.as_str() {
+        "interval" => interval_watch(cfg, job),
+        "none" => Ok(0),
+        _ => {
+            println!("Fallback: cron übernimmt die regelmäßigen Abgleiche.");
+            Ok(0)
+        }
+    }
+}
+
+/// Überwacht den Quellordner per inotify. Zu Beginn läuft ein vollständiger
+/// Abgleich, danach löst jede Änderungsserie nach der Debounce-Zeit einen
+/// weiteren rclone-Lauf aus.
+pub fn run_sync_watch(cfg: &Config, job: &SyncJob) -> Result<i32, String> {
+    let source = config::expand(&job.source);
+    let source_path = Path::new(&source);
+    if !source_path.exists() {
+        return Err(format!("Quelle existiert nicht: {}", source));
+    }
+    if !source_path.is_dir() {
+        return Err(format!("Quelle ist kein Ordner: {}", source));
+    }
+
+    let debounce = parse_watch_duration(&job.watch_debounce, Duration::from_secs(5));
+    let (tx, rx) = mpsc::channel::<DebounceEventResult>();
+    let mut debouncer = new_debouncer(debounce, None, move |result| {
+        let _ = tx.send(result);
+    })
+    .map_err(|e| format!("inotify: {}", e))?;
+
+    if let Err(e) = debouncer.watch(source_path, RecursiveMode::Recursive) {
+        if is_watch_limit_error(&e) {
+            return watch_fallback(cfg, job, &source, &e);
+        }
+        return Err(format!("Wächter für {}: {}", source, e));
+    }
+
+    println!("Wächter aktiv: {}", source);
+    // Erst nach dem Scharfschalten des Watchers abgleichen, damit Änderungen
+    // zwischen Scan und Watch-Start nicht verloren gehen.
+    initial_sync(cfg, job);
+
+    loop {
+        let result = rx.recv().map_err(|e| format!("Wächter-Kanal: {}", e))?;
+        match result {
+            Ok(events) => {
+                if !events.iter().any(relevant_event) {
+                    continue;
+                }
+                // Bereits eingetroffene Stapel einsammeln, damit eine große
+                // Änderungsserie nur einen Lauf auslöst.
+                while let Ok(next) = rx.try_recv() {
+                    if let Err(errors) = next {
+                        if let Some(e) = errors.iter().find(|e| is_watch_limit_error(e)) {
+                            return watch_fallback(cfg, job, &source, e);
+                        }
+                    }
+                }
+                println!("Änderungen erkannt, starte Abgleich");
+                if let Err(e) = run_watch_sync(cfg, job) {
+                    eprintln!("Sync: {}", e);
+                }
+            }
+            Err(errors) => {
+                if let Some(e) = errors.iter().find(|e| is_watch_limit_error(e)) {
+                    return watch_fallback(cfg, job, &source, e);
+                }
+                for e in errors {
+                    eprintln!("Wächter: {}", e);
+                }
+            }
+        }
+    }
 }
 
 pub fn run_watchdog(cfg: &Config) -> Result<i32, String> {

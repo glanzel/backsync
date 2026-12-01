@@ -1635,7 +1635,7 @@ function syncHeadHtml(job, idx) {
     <div class="dot ${dot}"></div>
     <div class="grow">
       <div class="name">${esc(job.name || job.id)}</div>
-      <div class="desc">${esc(job.source)} → ${esc(job.target_id ? targetName(job.target_id) : job.target)} · ${job.mode === "copy" ? "kopieren" : "abgleichen"} · ${esc(jobScheduleLabel(job))}${running ? " · läuft gerade" : ""}</div>
+      <div class="desc">${esc(job.source)} → ${esc(job.target_id ? targetName(job.target_id) : job.target)} · ${job.mode === "copy" ? "kopieren" : "abgleichen"} · ${esc(jobScheduleLabel(job))}${job.watch ? ` · ${live.watch?.active ? "Wächter aktiv" : "inotify"}` : ""}${running ? " · läuft gerade" : ""}</div>
     </div>
     <span class="chev">▸</span>
   </div>`;
@@ -1683,9 +1683,16 @@ function syncJob(job, idx) {
       <div class="field"><label>Timeout</label><input type="text" data-f="timeout" value="${esc(job.timeout)}"></div>
       <div class="field"><label>Transfers</label><input type="number" data-f="transfers" value="${job.transfers ?? ""}"></div>
       <div class="field"><label>Checkers</label><input type="number" data-f="checkers" value="${job.checkers ?? ""}"></div>
+      <div class="field"><label>Wächter-Debounce</label><input type="text" data-f="watch_debounce" value="${esc(job.watch_debounce || "5s")}"></div>
+      <div class="field"><label>Wächter-Fallback</label><select data-f="watch_fallback">
+        <option value="cron" ${job.watch_fallback !== "interval" && job.watch_fallback !== "none" ? "selected" : ""}>cron (Zeitplan bleibt)</option>
+        <option value="interval" ${job.watch_fallback === "interval" ? "selected" : ""}>eigener Intervall-Lauf</option>
+        <option value="none" ${job.watch_fallback === "none" ? "selected" : ""}>nur melden, kein Fallback</option>
+      </select></div>
       <div class="field"><label>Ausschlüsse (pro Zeile)</label><textarea data-f="exclude">${esc((job.exclude || []).join("\n"))}</textarea></div>
     </div>
     <label class="check"><input type="checkbox" data-f="enabled" ${job.enabled ? "checked" : ""}><span>aktiv</span></label>
+    <label class="check"><input type="checkbox" data-f="watch" ${job.watch ? "checked" : ""}><span>Änderungen per inotify sofort abgleichen</span></label>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px" data-sync-actions="${idx}">
       ${syncActionsHtml(job, idx)}
     </div>
@@ -2131,7 +2138,7 @@ function wire() {
   const ns = $("new-sync"); if (ns) ns.onclick = () => {
     if (page === "sync") collectSync();
     cfg.sync.push({ id: "sync" + (cfg.sync.length + 1), name: "Neuer Sync", enabled: true,
-      source: "", target_id: targets()[0]?.id || "", target_path: "", target: "", mode: "sync", schedule: "6h", schedule_cron: "0 */6 * * *", startup: "2min", timeout: "24h",
+      source: "", target_id: targets()[0]?.id || "", target_path: "", target: "", mode: "sync", watch: true, watch_debounce: "5s", watch_fallback: "cron", schedule: "6h", schedule_cron: "0 */6 * * *", startup: "2min", timeout: "24h",
       backup_dir: ".deleted/{timestamp}", exclude: [".deleted/**"], extra_flags: [], transfers: 4,
       checkers: 8, unit: "", timer: "" });
     openSync = cfg.sync.length - 1; render();

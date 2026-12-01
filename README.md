@@ -149,6 +149,24 @@ files removed by `sync` are moved to a timestamped trash folder instead of
 being lost. Excludes, transfer/checker counts, and extra rclone flags can be set
 per job.
 
+With `watch = true` (the default) Backsync also runs an inotify watcher for the
+job. It installs the recursive watch first, runs one full reconciliation, and
+then triggers another sync after changes have been quiet for `watch_debounce`.
+Changes that arrive during a running sync trigger the next run. If inotify
+cannot add the watch (usually `ENOSPC` because of the watch limit), Backsync
+shows a desktop notification with the current
+`fs.inotify.max_user_watches` value and follows `watch_fallback`:
+
+- `cron` (default): keep the normal cron/systemd schedule as fallback
+- `interval`: stay in the watcher process and sync with the old `schedule` interval
+- `none`: exit without a fallback
+
+Fanotify is not used because it normally requires root or `CAP_SYS_ADMIN`.
+Watching a whole filesystem is possible by using `/` as `source`, but it will
+usually require a much higher inotify watch limit; alternatively set
+`watch = false` and rely on the cron/systemd schedule only. Excluded paths can
+still produce events; rclone filters them normally.
+
 ### Restore
 
 Pick a job and a snapshot, browse its file tree – or search inside the
@@ -317,6 +335,9 @@ target_id = "pcloud"       # target ID
 target_path = "media"
 target = "pcloud:media"    # computed from target + path
 mode = "sync"              # or "copy"
+watch = true               # inotify watcher
+watch_debounce = "5s"      # quiet period before a sync
+watch_fallback = "cron"    # cron | interval | none
 schedule = "6h"            # systemd fallback
 schedule_cron = "0 */6 * * *"
 timeout = "24h"
@@ -350,6 +371,7 @@ backsync config                             # full configuration as JSON
 backsync add-path documents ~/photos        # add a folder (written to the TOML)
 backsync run restic documents               # back up now
 backsync run sync media                     # sync now
+backsync watch sync media                   # run the inotify watcher in the foreground
 backsync run watchdog                       # check the watchdog once
 backsync watchdog                           # same, short form
 backsync apply                              # write cron block (or systemd timers)
@@ -416,10 +438,14 @@ leaving the binary and configuration in place.
 ```
 ~/.config/systemd/user/backsync-restic-<id>.{service,timer}
 ~/.config/systemd/user/backsync-sync-<id>.{service,timer}
+~/.config/systemd/user/backsync-sync-<id>-watch.service
 ~/.config/systemd/user/backsync-watchdog.{service,timer}
 ```
 
-Timers are enabled with `enable --now`; services run as `oneshot` with
+The `-watch.service` is installed for every enabled sync job with `watch = true`
+and runs `backsync watch sync <id>`. It is used with both scheduling modes; the
+cron block or timer remains as the fallback. Timers are enabled with
+`enable --now`; services run as `oneshot` with
 `Restart=on-failure`. The watchdog writes its alarm to
 `~/.local/state/backsync/ALARM.txt` and calls `notify-send`.
 

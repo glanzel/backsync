@@ -152,6 +152,25 @@ Mit gesetztem `backup_dir` wandern Dateien, die `sync` entfernen würde, in
 einen Ordner mit Zeitstempel, statt verloren zu gehen. Ausschlüsse, Anzahl der
 Transfers/Checker und zusätzliche rclone-Flags lassen sich pro Job setzen.
 
+Mit `watch = true` (Standard) läuft zusätzlich ein inotify-Wächter für den Job.
+Er richtet den rekursiven Watch zuerst ein, macht einen vollständigen
+Startabgleich und löst danach einen weiteren Sync aus, sobald Änderungen für
+`watch_debounce` ruhig waren. Änderungen während eines laufenden Syncs lösen den
+nächsten Lauf aus. Kann inotify den Watch nicht anlegen (meist `ENOSPC` wegen
+des Watch-Limits), zeigt Backsync eine Desktop-Meldung mit dem aktuellen Wert
+von `fs.inotify.max_user_watches` und folgt `watch_fallback`:
+
+- `cron` (Standard): der normale cron-/systemd-Zeitplan bleibt als Rückfall
+- `interval`: der Wächterprozess bleibt aktiv und synct im alten `schedule`-Intervall
+- `none`: beenden, kein Rückfall
+
+Fanotify wird nicht verwendet, weil es normalerweise root bzw. `CAP_SYS_ADMIN`
+benötigt. Ein ganzes Dateisystem lässt sich über `source = "/"` beobachten,
+braucht aber in der Regel ein deutlich höheres inotify-Limit; alternativ
+`watch = false` setzen und nur den cron-/systemd-Zeitplan nutzen.
+Ausgeschlossene Pfade können weiterhin Ereignisse auslösen; rclone filtert sie
+normal.
+
 ### Wiederherstellen
 
 Job und Snapshot wählen und den Dateibaum durchsuchen – oder innerhalb des
@@ -328,6 +347,9 @@ target_id = "pcloud"       # Ziel-Kennung
 target_path = "media"
 target = "pcloud:media"    # wird aus Ziel + Pfad berechnet
 mode = "sync"              # oder "copy"
+watch = true               # inotify-Wächter
+watch_debounce = "5s"      # Ruhezeit vor einem Sync
+watch_fallback = "cron"    # cron | interval | none
 schedule = "6h"            # systemd-Rückfall
 schedule_cron = "0 */6 * * *"
 timeout = "24h"
@@ -361,6 +383,7 @@ backsync config                             # vollständige Konfiguration als JS
 backsync add-path dokumente ~/fotos         # Ordner hinzufügen (landet in der TOML)
 backsync run restic dokumente               # Backup jetzt
 backsync run sync medien                    # Sync jetzt
+backsync watch sync medien                  # inotify-Wächter im Vordergrund
 backsync run watchdog                       # Wächter einmal prüfen
 backsync watchdog                           # dasselbe, kurze Form
 backsync apply                              # cron-Block schreiben (oder systemd-Timer)
@@ -428,10 +451,14 @@ Konfiguration bleiben erhalten.
 ```
 ~/.config/systemd/user/backsync-restic-<id>.{service,timer}
 ~/.config/systemd/user/backsync-sync-<id>.{service,timer}
+~/.config/systemd/user/backsync-sync-<id>-watch.service
 ~/.config/systemd/user/backsync-watchdog.{service,timer}
 ```
 
-Timer werden aktiviert (`enable --now`), Dienste laufen als `oneshot` mit
+Der `-watch.service` wird für jeden aktiven Sync-Job mit `watch = true`
+angelegt und startet `backsync watch sync <id>`. Er wird in beiden
+Zeitplan-Modi verwendet; der cron-Block bzw. Timer bleibt als Rückfall
+bestehen. Timer werden aktiviert (`enable --now`), Dienste laufen als `oneshot` mit
 `Restart=on-failure`. Der Wächter schreibt den Alarm nach
 `~/.local/state/backsync/ALARM.txt` und schickt `notify-send`.
 

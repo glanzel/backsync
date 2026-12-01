@@ -116,6 +116,88 @@ fn sync_timer(cfg: &Config, id: &str) -> String {
     s
 }
 
+fn sync_watch_service(cfg: &Config, id: &str) -> String {
+    let job = config::find_sync(cfg, id).expect("job");
+    let log = log_file(cfg, "watch", id);
+    let mut s = String::new();
+    s.push_str("[Unit]\n");
+    s.push_str(&format!(
+        "Description=Backsync: Sync-Wächter „{}“\n",
+        job.name
+    ));
+    s.push_str("Wants=network-online.target\nAfter=network-online.target\n");
+    s.push_str("StartLimitIntervalSec=0\n\n");
+    s.push_str("[Service]\nType=simple\n");
+    s.push_str(&format!("ExecStart={} watch sync {}\n", bin_path(), job.id));
+    s.push_str("Restart=on-failure\nRestartSec=10s\n");
+    s.push_str("Nice=10\nIOSchedulingClass=idle\n");
+    s.push_str(&format!("StandardOutput=append:{}\n", log));
+    s.push_str(&format!("StandardError=append:{}\n", log));
+    s.push_str("\n[Install]\nWantedBy=default.target\n");
+    s
+}
+
+/// Schreibt und startet die Langlauf-Dienste für Sync-Jobs mit `watch = true`.
+/// Nicht mehr benötigte Wächter werden entfernt.
+pub fn install_watchers(cfg: &Config) -> Result<Vec<String>, String> {
+    let dir = config::systemd_dir();
+    let mut wanted: Vec<String> = Vec::new();
+    let mut written: Vec<String> = Vec::new();
+
+    for job in &cfg.sync_jobs {
+        if !job.enabled || !job.watch {
+            continue;
+        }
+        let unit = config::sync_watch_unit(job);
+        write_unit(&unit, &sync_watch_service(cfg, &job.id))?;
+        wanted.push(unit.clone());
+        written.push(unit);
+    }
+
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("backsync-sync-")
+                && name.ends_with("-watch.service")
+                && !wanted.contains(&name)
+            {
+                let _ = exec::run(
+                    "systemctl",
+                    &["--user", "disable", "--now", &name],
+                    &[],
+                    std::time::Duration::from_secs(15),
+                );
+                let _ = fs::remove_file(dir.join(&name));
+            }
+        }
+    }
+
+    let _ = exec::run(
+        "systemctl",
+        &["--user", "daemon-reload"],
+        &[],
+        std::time::Duration::from_secs(15),
+    );
+
+    for name in &wanted {
+        let _ = exec::run(
+            "systemctl",
+            &["--user", "enable", name],
+            &[],
+            std::time::Duration::from_secs(15),
+        );
+        // restart startet neue Wächter und übernimmt geänderte Konfiguration.
+        let _ = exec::run(
+            "systemctl",
+            &["--user", "restart", name],
+            &[],
+            std::time::Duration::from_secs(15),
+        );
+    }
+
+    Ok(written)
+}
+
 fn watchdog_service(cfg: &Config) -> String {
     let log = log_file(cfg, "watchdog", "main");
     let mut s = String::new();
@@ -214,6 +296,7 @@ pub fn install(cfg: &Config) -> Result<Vec<String>, String> {
         }
     }
 
+    written.extend(install_watchers(cfg)?);
     Ok(written)
 }
 
@@ -267,6 +350,7 @@ pub fn uninstall(cfg: &Config) -> Result<(), String> {
     for job in &cfg.sync_jobs {
         names.push(config::sync_unit(job));
         names.push(config::sync_timer(job));
+        names.push(config::sync_watch_unit(job));
     }
     names.push(config::watchdog_unit(cfg));
     names.push(config::watchdog_timer(cfg));

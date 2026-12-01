@@ -27,6 +27,18 @@ fn default_sync_timeout() -> String {
     "24h".into()
 }
 
+fn default_sync_watch_debounce() -> String {
+    "5s".into()
+}
+
+fn default_sync_watch_fallback() -> String {
+    "cron".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn default_mode() -> String {
     "sync".into()
 }
@@ -245,6 +257,13 @@ pub struct SyncJob {
     #[serde(skip)]
     pub rclone_config: String,
     pub mode: String,
+    /// Änderungen am Quellordner per inotify abgleichen (Standard: an).
+    #[serde(default = "default_true")]
+    pub watch: bool,
+    /// Ruhezeit, bevor nach einer Änderung synchronisiert wird.
+    pub watch_debounce: String,
+    /// Verhalten, wenn kein inotify-Watch möglich ist: cron, interval, none.
+    pub watch_fallback: String,
     pub schedule: String,
     /// Cron-Ausdruck (5 Felder). Leer = aus schedule ableiten.
     pub schedule_cron: String,
@@ -310,6 +329,12 @@ impl SyncJob {
         }
         if self.timeout.is_empty() {
             self.timeout = default_sync_timeout();
+        }
+        if self.watch_debounce.is_empty() {
+            self.watch_debounce = default_sync_watch_debounce();
+        }
+        if self.watch_fallback.is_empty() {
+            self.watch_fallback = default_sync_watch_fallback();
         }
         self
     }
@@ -458,6 +483,11 @@ pub fn sync_timer(job: &SyncJob) -> String {
     } else {
         format!("backsync-sync-{}.timer", unit_id(&job.id))
     }
+}
+
+/// Langlaufender Dienst, der den Quellordner per inotify überwacht.
+pub fn sync_watch_unit(job: &SyncJob) -> String {
+    format!("backsync-sync-{}-watch.service", unit_id(&job.id))
 }
 
 pub fn watchdog_unit(cfg: &Config) -> String {
@@ -850,6 +880,12 @@ fn validate(cfg: &Config) -> Result<(), String> {
             if j.mode != "sync" && j.mode != "copy" {
                 return Err(format!("{}: Modus muss sync oder copy sein", j.name));
             }
+            if !matches!(j.watch_fallback.as_str(), "cron" | "interval" | "none") {
+                return Err(format!(
+                    "{}: Wächter-Fallback muss cron, interval oder none sein",
+                    j.name
+                ));
+            }
         }
     }
     Ok(())
@@ -942,6 +978,7 @@ fn seed() -> Config {
                 enabled: true,
                 source: media.to_string_lossy().into_owned(),
                 target: "pcloud:media".into(),
+                watch: true,
                 backup_dir: ".deleted/{timestamp}".into(),
                 exclude: vec![".deleted/**".into()],
                 transfers: Some(4),
@@ -1314,6 +1351,25 @@ paths = ["/tmp/data"]
         assert!(cfg.vaults.is_empty());
         assert!(cfg.restic_jobs[0].vaults.is_empty());
         assert_eq!(cfg.restic_jobs[0].repository, "s3:bucket/restic");
+    }
+
+    #[test]
+    fn sync_watch_is_enabled_by_default() {
+        let cfg: Config = toml::from_str(
+            r#"
+[[sync]]
+id = "media"
+source = "/tmp/source"
+target = "/tmp/target"
+"#,
+        )
+        .unwrap();
+
+        let cfg = normalize(cfg);
+        let job = &cfg.sync_jobs[0];
+        assert!(job.watch);
+        assert_eq!(job.watch_debounce, "5s");
+        assert_eq!(job.watch_fallback, "cron");
     }
 
     #[test]

@@ -64,6 +64,8 @@ pub struct SyncStatus {
     pub error: String,
     #[serde(flatten)]
     pub unit: UnitInfo,
+    /// Status des inotify-Wächters (leer, wenn `watch = false`).
+    pub watch: UnitInfo,
 }
 
 #[derive(Serialize, Default)]
@@ -759,6 +761,21 @@ fn sync_status(cfg: &Config, job: &SyncJob) -> SyncStatus {
         unit.last = last_run_from_log(&log);
     }
 
+    let mut watch = UnitInfo::default();
+    if job.watch {
+        let watch_unit = config::sync_watch_unit(job);
+        let watch_log = config::log_path(cfg, "watch", &job.id);
+        watch = unit_info(
+            &watch_unit,
+            &watch_unit,
+            &watch_log.to_string_lossy(),
+            3,
+        );
+        if watch.active {
+            watch.next = "inotify".into();
+        }
+    }
+
     SyncStatus {
         id: job.id.clone(),
         name: job.name.clone(),
@@ -769,6 +786,7 @@ fn sync_status(cfg: &Config, job: &SyncJob) -> SyncStatus {
         progress,
         error: String::new(),
         unit,
+        watch,
     }
 }
 

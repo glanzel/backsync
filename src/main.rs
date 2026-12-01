@@ -853,6 +853,28 @@ fn cli() -> Option<i32> {
                 }
             }
         }
+        "watch" => {
+            let kind = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let id = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            if kind != "sync" || id.is_empty() {
+                eprintln!("Aufruf: backsync watch sync <id>");
+                return Some(2);
+            }
+            let cfg = config::load();
+            match config::find_sync(&cfg, id) {
+                Some(job) => match runner::run_sync_watch(&cfg, job) {
+                    Ok(code) => Some(code),
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        Some(2)
+                    }
+                },
+                None => {
+                    eprintln!("Sync-Job {} nicht gefunden", id);
+                    Some(2)
+                }
+            }
+        }
         "watchdog" => {
             let cfg = config::load();
             match runner::run_watchdog(&cfg) {
@@ -1150,6 +1172,7 @@ fn cli() -> Option<i32> {
                    config                       Konfiguration als JSON\n\
                    add-path <job> <pfad>...     Ordner zum Backup hinzufügen\n\
                    run restic|sync|watchdog <id>\n\
+                   watch sync <id>              Quellordner per inotify überwachen\n\
                    watchdog                     Wächter einmal ausführen\n\
                    apply                        Zeitpläne (cron/systemd) schreiben\n\
                    cron-print                   geplante cron-Zeilen als JSON\n\
