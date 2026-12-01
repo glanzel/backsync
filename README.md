@@ -447,7 +447,9 @@ and runs `backsync watch sync <id>`. It is used with both scheduling modes; the
 cron block or timer remains as the fallback. Timers are enabled with
 `enable --now`; services run as `oneshot` with
 `Restart=on-failure`. The watchdog writes its alarm to
-`~/.local/state/backsync/ALARM.txt` and calls `notify-send`.
+`~/.local/state/backsync/ALARM.txt` and calls `notify-send`. After a successful
+backup or sync, Backsync triggers the watchdog once if an alarm file exists, so
+a stale alarm disappears immediately instead of at the next schedule.
 
 ## Project layout
 

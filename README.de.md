@@ -460,7 +460,10 @@ angelegt und startet `backsync watch sync <id>`. Er wird in beiden
 Zeitplan-Modi verwendet; der cron-Block bzw. Timer bleibt als Rückfall
 bestehen. Timer werden aktiviert (`enable --now`), Dienste laufen als `oneshot` mit
 `Restart=on-failure`. Der Wächter schreibt den Alarm nach
-`~/.local/state/backsync/ALARM.txt` und schickt `notify-send`.
+`~/.local/state/backsync/ALARM.txt` und schickt `notify-send`. Nach einem
+erfolgreichen Backup oder Sync stößt Backsync den Wächter einmal an, wenn eine
+Alarmdatei existiert; ein alter Alarm verschwindet dadurch sofort statt erst
+beim nächsten Zeitplan.
 
 ## Aufbau
 

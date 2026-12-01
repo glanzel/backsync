@@ -3,6 +3,7 @@ use crate::exec::{self, Output};
 use notify_debouncer_full::notify::{self, EventKind, RecursiveMode};
 use notify_debouncer_full::{new_debouncer, DebounceEventResult};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -272,7 +273,28 @@ pub fn run_restic_job(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
         }
         let _ = e;
     }
+    if last_code == 0 {
+        refresh_alarm_after_success(cfg);
+    }
     Ok(last_code)
+}
+
+/// Nach einem erfolgreichen Lauf den Wächter anstoßen, damit ein alter Alarm
+/// sofort verschwindet und nicht bis zum nächsten Zeitplan stehen bleibt.
+fn refresh_alarm_after_success(cfg: &Config) {
+    if !config::alarm_path(cfg).exists() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = Command::new(exe)
+        .args(["run", "watchdog"])
+        .env("PATH", exec::path_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 fn run_restic_target(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
@@ -336,14 +358,18 @@ pub fn run_sync_job(cfg: &Config, job: &SyncJob) -> Result<i32, String> {
         vec![("RCLONE_CONFIG", config::expand(&job.rclone_config))]
     };
     let env_ref: Vec<(&str, String)> = env;
-    exec::run_logged(
+    let code = exec::run_logged(
         "rclone",
         &args_ref,
         &env_ref,
         sync_timeout(job),
         &log,
         Some(&key),
-    )
+    )?;
+    if code == 0 {
+        refresh_alarm_after_success(cfg);
+    }
+    Ok(code)
 }
 
 fn parse_watch_duration(s: &str, fallback: Duration) -> Duration {
