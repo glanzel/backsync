@@ -28,11 +28,13 @@ restic/rclone/cron setups back in.
   and the marked `backsync` block is managed
 - **Import**: rclone remotes, foreign restic/rclone cron lines, and systemd
   timers are detected and can be adopted as disabled targets/jobs
+- **Tray icon** with quick actions; the installer sets up login autostart
 - Works completely **without the UI** (`backsync run …`)
 
 ## Download & install
 
-There are no prebuilt packages yet, so Backsync is built from source.
+There is no distro package yet. A prebuilt Linux x86_64 binary lives in
+[`dist/`](dist/), and Backsync can also be built from source.
 
 ### 1. Prerequisites
 
@@ -40,29 +42,45 @@ Rust (via [rustup](https://rustup.rs/)) and the GTK/WebKit development headers:
 
 ```bash
 sudo apt install build-essential pkg-config \
-  libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev
+  libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+  libayatana-appindicator3-dev
 ```
 
 The tools Backsync drives at runtime:
 
 ```bash
-sudo apt install restic rclone cron zenity    # zenity only for the folder picker
+sudo apt install restic rclone cron zenity \
+  libayatana-appindicator3-1              # tray icon; zenity only for the folder picker
 ```
 
-### 2. Build and install the binary
+### 2. Build and install
+
+The installer builds Backsync, copies it to `~/.local/bin/backsync`, and sets up
+the menu entry, tray autostart, icon, and schedules:
 
 ```bash
 git clone https://github.com/glanzel/backsync.git
 cd backsync
 
-cargo build --release
+./install.sh
+```
 
+Or use the prebuilt binary directly:
+
+```bash
+./dist/backsync-linux-x86_64 install
+```
+
+If you only want the binary:
+
+```bash
+cargo build --release
 mkdir -p ~/.local/bin
 cp target/release/backsync ~/.local/bin/
 ```
 
-Make sure `~/.local/bin` is on your `PATH`. The binary is self-contained – no
-installation step beyond copying it is required.
+Make sure `~/.local/bin` is on your `PATH`. `backsync install` is the step that
+wires up the tray autostart; copying the binary alone does not.
 
 ### 3. First start
 
@@ -130,6 +148,24 @@ only adds and updates files and never deletes anything. With `backup_dir` set,
 files removed by `sync` are moved to a timestamped trash folder instead of
 being lost. Excludes, transfer/checker counts, and extra rclone flags can be set
 per job.
+
+With `watch = true` (the default) Backsync also runs an inotify watcher for the
+job. It installs the recursive watch first, runs one full reconciliation, and
+then triggers another sync after changes have been quiet for `watch_debounce`.
+Changes that arrive during a running sync trigger the next run. If inotify
+cannot add the watch (usually `ENOSPC` because of the watch limit), Backsync
+shows a desktop notification with the current
+`fs.inotify.max_user_watches` value and follows `watch_fallback`:
+
+- `cron` (default): keep the normal cron/systemd schedule as fallback
+- `interval`: stay in the watcher process and sync with the old `schedule` interval
+- `none`: exit without a fallback
+
+Fanotify is not used because it normally requires root or `CAP_SYS_ADMIN`.
+Watching a whole filesystem is possible by using `/` as `source`, but it will
+usually require a much higher inotify watch limit; alternatively set
+`watch = false` and rely on the cron/systemd schedule only. Excluded paths can
+still produce events; rclone filters them normally.
 
 ### Restore
 
@@ -299,6 +335,9 @@ target_id = "pcloud"       # target ID
 target_path = "media"
 target = "pcloud:media"    # computed from target + path
 mode = "sync"              # or "copy"
+watch = true               # inotify watcher
+watch_debounce = "5s"      # quiet period before a sync
+watch_fallback = "cron"    # cron | interval | none
 schedule = "6h"            # systemd fallback
 schedule_cron = "0 */6 * * *"
 timeout = "24h"
@@ -322,11 +361,17 @@ create two jobs.
 
 ```
 backsync                                    # start the UI
+backsync --tray                             # start only the tray icon
+backsync install                            # set up binary, menu, tray autostart, schedule
+backsync install --no-autostart --no-start  # set up without login start / immediate tray
+backsync uninstall                          # remove autostart, menu entry, icon, schedules
+backsync version                            # print the version
 backsync list                               # configured targets and jobs
 backsync config                             # full configuration as JSON
 backsync add-path documents ~/photos        # add a folder (written to the TOML)
 backsync run restic documents               # back up now
 backsync run sync media                     # sync now
+backsync watch sync media                   # run the inotify watcher in the foreground
 backsync run watchdog                       # check the watchdog once
 backsync watchdog                           # same, short form
 backsync apply                              # write cron block (or systemd timers)
@@ -357,6 +402,35 @@ additionally from `~/.local/state/restic/backup.log` and
 Set `BACKSYNC_RESTIC` to point at a restic binary that is not on `PATH` (the
 `binary` setting in the TOML takes precedence).
 
+## Tray and autostart
+
+Backsync starts a system tray icon (AppIndicator / StatusNotifierItem). Its menu
+offers *Open window*, *Start backups now*, *Start sync now*, *Run watchdog*, and
+*Quit*. Closing the window hides it instead of stopping the app; use the tray
+menu to quit. Starting `backsync` again brings the running window to the front
+instead of opening a second instance.
+
+`backsync install` sets up everything for the current user:
+
+```
+~/.local/bin/backsync
+~/.local/share/applications/backsync.desktop
+~/.config/autostart/backsync.desktop
+~/.local/share/icons/hicolor/128x128/apps/backsync.png
+~/.config/systemd/user/backsync-*.{service,timer}   # only with scheduler = "systemd"
+```
+
+The autostart entry launches `backsync --tray`, so login shows only the icon,
+not the window. It uses the XDG autostart specification and works on GNOME,
+KDE, XFCE, Cinnamon, MATE, LXQt, and most other desktops. Ubuntu enables the
+required AppIndicator extension by default; on Fedora/GNOME install and enable
+`gnome-shell-extension-appindicator`.
+
+`backsync install --no-autostart` skips the login start, and `--no-start`
+keeps the tray from starting immediately after installation.
+`backsync uninstall` removes autostart, menu entry, icon, and schedules while
+leaving the binary and configuration in place.
+
 ## systemd units
 
 `backsync apply` with `scheduler = "systemd"` creates, for every active job:
@@ -364,12 +438,18 @@ Set `BACKSYNC_RESTIC` to point at a restic binary that is not on `PATH` (the
 ```
 ~/.config/systemd/user/backsync-restic-<id>.{service,timer}
 ~/.config/systemd/user/backsync-sync-<id>.{service,timer}
+~/.config/systemd/user/backsync-sync-<id>-watch.service
 ~/.config/systemd/user/backsync-watchdog.{service,timer}
 ```
 
-Timers are enabled with `enable --now`; services run as `oneshot` with
+The `-watch.service` is installed for every enabled sync job with `watch = true`
+and runs `backsync watch sync <id>`. It is used with both scheduling modes; the
+cron block or timer remains as the fallback. Timers are enabled with
+`enable --now`; services run as `oneshot` with
 `Restart=on-failure`. The watchdog writes its alarm to
-`~/.local/state/backsync/ALARM.txt` and calls `notify-send`.
+`~/.local/state/backsync/ALARM.txt` and calls `notify-send`. After a successful
+backup or sync, Backsync triggers the watchdog once if an alarm file exists, so
+a stale alarm disappears immediately instead of at the next schedule.
 
 ## Project layout
 
@@ -383,8 +463,11 @@ Timers are enabled with `enable --now`; services run as `oneshot` with
 | `src/runner.rs` | call restic/rclone, watchdog, restore |
 | `src/status.rs` | status for UI and CLI (cached) |
 | `src/units.rs` | generate systemd units from the configuration |
-| `src/main.rs` | Tauri commands and CLI |
+| `src/install.rs` | menu entry, tray autostart, icon, user install |
+| `src/main.rs` | Tauri commands, tray, IPC, and CLI |
 | `ui/index.html` | user interface (HTML/CSS/JS, no bundler) |
+| `install.sh` | build and install in one step |
+| `dist/` | prebuilt Linux x86_64 binary and checksum |
 
 The window starts hidden and shows itself after the first render;
 `WEBKIT_DISABLE_DMABUF_RENDERER=1` prevents white areas on NVIDIA/X11.

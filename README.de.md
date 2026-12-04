@@ -29,11 +29,13 @@ vorhandene restic-/rclone-/cron-Konfigurationen wieder ein.
 - **Import**: rclone-Remotes, fremde restic-/rclone-Cronzeilen und
   systemd-Timer werden erkannt und können als deaktivierte Ziele/Aufträge
   übernommen werden
+- **Tray-Symbol** mit Schnellzugriff; die Installation richtet den Autostart ein
 - Funktioniert vollständig **ohne Oberfläche** (`backsync run …`)
 
 ## Download und Installation
 
-Fertige Pakete gibt es noch nicht, Backsync wird aus dem Quellcode gebaut.
+Ein Distributionspaket gibt es noch nicht. Ein fertiges Linux-x86_64-Binary
+liegt in [`dist/`](dist/), alternativ wird Backsync aus dem Quellcode gebaut.
 
 ### 1. Voraussetzungen
 
@@ -41,29 +43,45 @@ Rust (über [rustup](https://rustup.rs/)) und die GTK-/WebKit-Entwicklungspakete
 
 ```bash
 sudo apt install build-essential pkg-config \
-  libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev
+  libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+  libayatana-appindicator3-dev
 ```
 
 Die Werkzeuge, die Backsync zur Laufzeit aufruft:
 
 ```bash
-sudo apt install restic rclone cron zenity    # zenity nur für die Ordnerauswahl
+sudo apt install restic rclone cron zenity \
+  libayatana-appindicator3-1              # Tray-Symbol; zenity nur für die Ordnerauswahl
 ```
 
 ### 2. Bauen und installieren
+
+Der Installer baut Backsync, kopiert es nach `~/.local/bin/backsync` und
+richtet Menüeintrag, Tray-Autostart, Symbol und Zeitpläne ein:
 
 ```bash
 git clone https://github.com/glanzel/backsync.git
 cd backsync
 
-cargo build --release
+./install.sh
+```
 
+Oder direkt mit dem hinterlegten Binary:
+
+```bash
+./dist/backsync-linux-x86_64 install
+```
+
+Nur das Binary kopieren:
+
+```bash
+cargo build --release
 mkdir -p ~/.local/bin
 cp target/release/backsync ~/.local/bin/
 ```
 
-`~/.local/bin` muss im `PATH` liegen. Das Binary ist eigenständig – außer dem
-Kopieren ist keine Installation nötig.
+`~/.local/bin` muss im `PATH` liegen. Erst `backsync install` verdrahtet den
+Tray-Autostart; reines Kopieren des Binaries genügt dafür nicht.
 
 ### 3. Erster Start
 
@@ -133,6 +151,25 @@ Jeder `[[sync]]`-Job kopiert ein Verzeichnis auf einen Zielpfad.
 Mit gesetztem `backup_dir` wandern Dateien, die `sync` entfernen würde, in
 einen Ordner mit Zeitstempel, statt verloren zu gehen. Ausschlüsse, Anzahl der
 Transfers/Checker und zusätzliche rclone-Flags lassen sich pro Job setzen.
+
+Mit `watch = true` (Standard) läuft zusätzlich ein inotify-Wächter für den Job.
+Er richtet den rekursiven Watch zuerst ein, macht einen vollständigen
+Startabgleich und löst danach einen weiteren Sync aus, sobald Änderungen für
+`watch_debounce` ruhig waren. Änderungen während eines laufenden Syncs lösen den
+nächsten Lauf aus. Kann inotify den Watch nicht anlegen (meist `ENOSPC` wegen
+des Watch-Limits), zeigt Backsync eine Desktop-Meldung mit dem aktuellen Wert
+von `fs.inotify.max_user_watches` und folgt `watch_fallback`:
+
+- `cron` (Standard): der normale cron-/systemd-Zeitplan bleibt als Rückfall
+- `interval`: der Wächterprozess bleibt aktiv und synct im alten `schedule`-Intervall
+- `none`: beenden, kein Rückfall
+
+Fanotify wird nicht verwendet, weil es normalerweise root bzw. `CAP_SYS_ADMIN`
+benötigt. Ein ganzes Dateisystem lässt sich über `source = "/"` beobachten,
+braucht aber in der Regel ein deutlich höheres inotify-Limit; alternativ
+`watch = false` setzen und nur den cron-/systemd-Zeitplan nutzen.
+Ausgeschlossene Pfade können weiterhin Ereignisse auslösen; rclone filtert sie
+normal.
 
 ### Wiederherstellen
 
@@ -310,6 +347,9 @@ target_id = "pcloud"       # Ziel-Kennung
 target_path = "media"
 target = "pcloud:media"    # wird aus Ziel + Pfad berechnet
 mode = "sync"              # oder "copy"
+watch = true               # inotify-Wächter
+watch_debounce = "5s"      # Ruhezeit vor einem Sync
+watch_fallback = "cron"    # cron | interval | none
 schedule = "6h"            # systemd-Rückfall
 schedule_cron = "0 */6 * * *"
 timeout = "24h"
@@ -333,11 +373,17 @@ Snapshot-Verläufe möchte, legt dafür zwei Jobs an.
 
 ```
 backsync                                    # Oberfläche starten
+backsync --tray                             # nur das Tray-Symbol starten
+backsync install                            # Binary, Menü, Tray-Autostart und Zeitplan einrichten
+backsync install --no-autostart --no-start  # ohne Login-Start / sofortiges Tray
+backsync uninstall                          # Autostart, Menü, Symbol und Zeitpläne entfernen
+backsync version                            # Version anzeigen
 backsync list                               # konfigurierte Ziele und Jobs
 backsync config                             # vollständige Konfiguration als JSON
 backsync add-path dokumente ~/fotos         # Ordner hinzufügen (landet in der TOML)
 backsync run restic dokumente               # Backup jetzt
 backsync run sync medien                    # Sync jetzt
+backsync watch sync medien                  # inotify-Wächter im Vordergrund
 backsync run watchdog                       # Wächter einmal prüfen
 backsync watchdog                           # dasselbe, kurze Form
 backsync apply                              # cron-Block schreiben (oder systemd-Timer)
@@ -368,6 +414,36 @@ Altinstallation zusätzlich aus `~/.local/state/restic/backup.log` und
 Mit `BACKSYNC_RESTIC` lässt sich ein restic-Binary angeben, das nicht im `PATH`
 liegt (die Einstellung `binary` in der TOML hat Vorrang).
 
+## Tray und Autostart
+
+Beim Start legt Backsync ein Symbol im System-Tray an (AppIndicator /
+StatusNotifierItem). Das Menü bietet *Fenster öffnen*, *Backups jetzt starten*,
+*Sync jetzt starten*, *Wächter prüfen* und *Beenden*. Das Schließen des Fensters
+beendet die App nicht, sondern blendet sie nur aus; beendet wird über das
+Tray-Menü. Ein zweiter Aufruf von `backsync` holt das laufende Fenster wieder
+nach vorn, statt eine zweite Instanz zu starten.
+
+`backsync install` richtet alles für den aktuellen Benutzer ein:
+
+```
+~/.local/bin/backsync
+~/.local/share/applications/backsync.desktop
+~/.config/autostart/backsync.desktop
+~/.local/share/icons/hicolor/128x128/apps/backsync.png
+~/.config/systemd/user/backsync-*.{service,timer}   # nur mit scheduler = "systemd"
+```
+
+Der Autostart startet `backsync --tray`, also nur das Symbol, ohne Fenster. Das
+funktioniert über die XDG-Autostart-Spezifikation in GNOME, KDE, XFCE, Cinnamon,
+MATE, LXQt und den meisten anderen Desktops. Unter Ubuntu ist die nötige
+AppIndicator-Erweiterung bereits aktiv; bei Fedora/GNOME muss sie ggf. als
+`gnome-shell-extension-appindicator` aktiviert werden.
+
+`backsync install --no-autostart` lässt den Login-Start weg, `--no-start`
+startet das Tray nach der Installation nicht sofort. `backsync uninstall`
+entfernt Autostart, Menüeintrag, Symbol und Zeitpläne; Programm und
+Konfiguration bleiben erhalten.
+
 ## systemd-Units
 
 `backsync apply` erzeugt mit `scheduler = "systemd"` pro aktivem Job:
@@ -375,12 +451,19 @@ liegt (die Einstellung `binary` in der TOML hat Vorrang).
 ```
 ~/.config/systemd/user/backsync-restic-<id>.{service,timer}
 ~/.config/systemd/user/backsync-sync-<id>.{service,timer}
+~/.config/systemd/user/backsync-sync-<id>-watch.service
 ~/.config/systemd/user/backsync-watchdog.{service,timer}
 ```
 
-Timer werden aktiviert (`enable --now`), Dienste laufen als `oneshot` mit
+Der `-watch.service` wird für jeden aktiven Sync-Job mit `watch = true`
+angelegt und startet `backsync watch sync <id>`. Er wird in beiden
+Zeitplan-Modi verwendet; der cron-Block bzw. Timer bleibt als Rückfall
+bestehen. Timer werden aktiviert (`enable --now`), Dienste laufen als `oneshot` mit
 `Restart=on-failure`. Der Wächter schreibt den Alarm nach
-`~/.local/state/backsync/ALARM.txt` und schickt `notify-send`.
+`~/.local/state/backsync/ALARM.txt` und schickt `notify-send`. Nach einem
+erfolgreichen Backup oder Sync stößt Backsync den Wächter einmal an, wenn eine
+Alarmdatei existiert; ein alter Alarm verschwindet dadurch sofort statt erst
+beim nächsten Zeitplan.
 
 ## Aufbau
 
@@ -394,8 +477,11 @@ Timer werden aktiviert (`enable --now`), Dienste laufen als `oneshot` mit
 | `src/runner.rs` | restic/rclone aufrufen, Wächter, Restore |
 | `src/status.rs` | Status für Oberfläche und CLI (mit Cache) |
 | `src/units.rs` | systemd-Units aus der Konfiguration erzeugen |
-| `src/main.rs` | Tauri-Commands und CLI |
+| `src/install.rs` | Menüeintrag, Tray-Autostart, Symbol, Benutzerinstallation |
+| `src/main.rs` | Tauri-Commands, Tray, IPC und CLI |
 | `ui/index.html` | Oberfläche (HTML/CSS/JS, kein Bundler) |
+| `install.sh` | bauen und installieren in einem Schritt |
+| `dist/` | fertiges Linux-x86_64-Binary samt Prüfsumme |
 
 Das Fenster startet unsichtbar und zeigt sich nach dem ersten Render;
 `WEBKIT_DISABLE_DMABUF_RENDERER=1` verhindert weiße Flächen auf NVIDIA/X11.

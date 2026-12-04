@@ -217,6 +217,10 @@ pub fn install(cfg: &Config) -> Result<Vec<String>, String> {
             disabled.join(", ")
         ));
     }
+    let watchers = units::install_watchers(cfg)?;
+    if !watchers.is_empty() {
+        lines.push(format!("Sync-Wächter: {}", watchers.join(", ")));
+    }
     Ok(lines)
 }
 

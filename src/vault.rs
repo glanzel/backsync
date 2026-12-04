@@ -1620,6 +1620,7 @@ pub fn import_scan(cfg: &Config) -> Result<(Config, usize), String> {
                 target_id: tid,
                 target: j.target.clone(),
                 mode: mode.into(),
+                watch: true,
                 schedule_cron: expr.clone(),
                 schedule: schedule::systemd_duration(&expr).unwrap_or_else(|| "24h".into()),
                 transfers: Some(4),
