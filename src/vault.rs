@@ -533,6 +533,66 @@ pub fn rclone_remotes_typed() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Ein vorhandener Unterordner eines Ziels, für die Pfadauswahl in der
+/// Oberfläche.
+#[derive(Serialize, Clone, Default, Debug)]
+pub struct TargetDir {
+    pub name: String,
+    /// Unterpfad relativ zur Zielwurzel (z. B. "accounts").
+    pub path: String,
+}
+
+/// Listet die vorhandenen Unterordner eines Ziels auf. `path` ist der
+/// Unterpfad im Ziel, leer steht für die Wurzel. So lässt sich in der
+/// Oberfläche auswählen, was im Ziel bereits existiert.
+pub fn target_dirs(cfg: &Config, target_id: &str, path: &str) -> Result<Vec<TargetDir>, String> {
+    let target = cfg
+        .vaults
+        .iter()
+        .find(|v| v.id == target_id)
+        .ok_or_else(|| format!("Ziel {} nicht gefunden", target_id))?;
+    let root = config::target_sync_location(target, path);
+    let root = root.trim();
+    if root.is_empty() {
+        return Err("Das Ziel hat keinen Speicherort.".into());
+    }
+    let envs = if target.rclone_config.is_empty() {
+        Vec::new()
+    } else {
+        vec![("RCLONE_CONFIG", config::expand(&target.rclone_config))]
+    };
+    let env_ref: Vec<(&str, String)> = envs;
+    let out = exec::run(
+        "rclone",
+        &["lsf", root, "--dirs-only", "--max-depth", "1"],
+        &env_ref,
+        std::time::Duration::from_secs(30),
+    );
+    if !out.ok() {
+        let detail = out.stderr.trim();
+        return Err(if detail.is_empty() {
+            format!(
+                "Ordner in {} konnten nicht gelesen werden (Code {}).",
+                root, out.code
+            )
+        } else {
+            detail.to_string()
+        });
+    }
+    let mut dirs: Vec<TargetDir> = out
+        .stdout
+        .lines()
+        .map(|line| line.trim().trim_end_matches('/'))
+        .filter(|name| !name.is_empty())
+        .map(|name| TargetDir {
+            name: name.to_string(),
+            path: config::join_target(path, name),
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(dirs)
+}
+
 /// Von rclone als geheim markierte Optionen je Backend. Wird einmalig aus
 /// `rclone config providers` geladen, damit keine Passwörter an die
 /// Oberfläche gelangen. Gleichzeitig merken wir uns, ob ein Backend einen

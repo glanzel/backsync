@@ -220,7 +220,11 @@ With systemd, cron schedules are mapped to valid intervals (`1h`, `24h`,
 Six areas: **Overview**, **Backup**, **Sync**, **Restore**, **History**,
 **Settings** – with top navigation, a timeline of recent runs, headline
 figures, and filter tabs. **Backup** separates backup jobs and targets; the
-sync page uses the same target list.
+sync page uses the same target list. The UI does not poll on a fixed interval:
+the configuration, rclone configuration, and state directories are watched
+via inotify. Runs are detected through their PID files; only while a run is
+active is progress refreshed every 10 seconds. Idle load is therefore
+practically zero, without continuously watching log files.
 
 - **Target**: these are the rclone remotes (e.g. `pcloud`). The UI reads name,
   type, and every option from the rclone configuration and writes changes back
@@ -230,10 +234,12 @@ sync page uses the same target list.
   required. Passwords and tokens use password fields with a show button; rclone
   stores them obscured again on save. Targets store no restic password.
 - **Create a backup job**: collect sources, choose target and path within the
-  target, set the restic password (new or an existing password file), choose a
-  schedule (presets or a custom cron expression) and retention.
+  target (existing folders in the target are shown for selection), set the
+  restic password (new or an existing password file), choose a schedule
+  (presets or a custom cron expression) and retention.
 - **Sync job**: choose source, target, and path within the target from the
-  same list; no restic password needed.
+  same list; existing folders in the target can be browsed. Folders already
+  used by other jobs are marked. No restic password needed.
 - **Migration**: rclone targets, old paths, and foreign restic/rclone cron
   lines are adopted; imported jobs start out disabled.
 - Start runs by hand and cancel them again. Cancelling stops `systemctl stop`

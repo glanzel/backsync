@@ -354,6 +354,13 @@
   .notice b { color: var(--text); }
   .stack { display: flex; flex-direction: column; gap: 2px; }
   .scanline { font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; color: var(--muted); padding: 7px 0; border-bottom: 1px solid var(--line); word-break: break-all; }
+  .dirlist { border: 1px solid var(--line-2); border-radius: 8px; overflow: auto; max-height: 280px; background: #0c1015; }
+  .diritem { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-bottom: 1px solid var(--line); cursor: pointer; font-size: 12.5px; }
+  .diritem:last-child { border-bottom: 0; }
+  .diritem:hover { background: #101820; }
+  .diritem .ico { width: 14px; text-align: center; color: var(--teal-light); }
+  .diritem .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .diritem .used { font-size: 10.5px; color: var(--amber); white-space: nowrap; }
   @media (max-width: 700px) {
     .choice-grid { grid-template-columns: 1fr; }
     .jobrow { grid-template-columns: 14px minmax(0,1fr); }
@@ -796,7 +803,7 @@ function pageBackup() {
       <span class="hint">Erstellen Sie Snapshots Ihrer Daten.</span>
       <div class="grow"></div>
     </div>
-    <div>${jobs.map(jobRow).join("") || '<div class="empty">Noch keine Sicherungsaufträge</div>'}</div>
+    <div id="backup-jobs">${jobs.map(jobRow).join("") || '<div class="empty">Noch keine Sicherungsaufträge</div>'}</div>
 
     <div class="secbar">
       <h3>Ziele</h3>
@@ -907,9 +914,74 @@ async function openTarget(id) {
   renderModal();
 }
 
+/* ---------- Ordner im Ziel auswählen ---------- */
+let pathPickerApply = null;
+let pathPickerReturn = null;
+
+function targetPathUsers(targetId, path, ignore) {
+  const want = String(path || "").replace(/^\/+|\/+$/g, "");
+  const names = [];
+  for (const j of (cfg?.sync || [])) {
+    if (ignore && ignore.kind === "sync" && ignore.id === j.id) continue;
+    if ((j.target_id || "") !== targetId) continue;
+    const p = String(j.target_path || "").replace(/^\/+|\/+$/g, "");
+    if (p === want) names.push(j.name || j.id);
+  }
+  for (const j of (cfg?.restic || [])) {
+    if (ignore && ignore.kind === "restic" && ignore.id === j.id) continue;
+    if (!jobTargetIds(j).includes(targetId)) continue;
+    const p = String(j.target_path || "").replace(/^\/+|\/+$/g, "");
+    if (p === want) names.push(j.name || j.id);
+  }
+  return names;
+}
+
+async function loadTargetDirs() {
+  if (!modal || modal.kind !== "pathpick") return;
+  const d = modal.data;
+  d.loading = true;
+  d.error = "";
+  renderModal();
+  try {
+    const entries = await inv("target_dirs", { targetId: d.target_id, path: d.path });
+    if (!modal || modal.kind !== "pathpick") return;
+    d.entries = entries || [];
+  } catch (e) {
+    if (!modal || modal.kind !== "pathpick") return;
+    d.entries = [];
+    d.error = String(e);
+  }
+  d.loading = false;
+  if (modal && modal.kind === "pathpick") renderModal();
+}
+
+function openTargetPathPicker(targetId, path, apply, returnTo, ignore) {
+  if (!targetId) { toast("Bitte zuerst ein Ziel auswählen", true); return; }
+  pathPickerApply = apply || null;
+  pathPickerReturn = returnTo || null;
+  modal = {
+    kind: "pathpick",
+    mode: "pick",
+    data: {
+      target_id: targetId,
+      path: String(path || "").replace(/^\/+|\/+$/g, ""),
+      ignore: ignore || null,
+      entries: [], loading: true, error: ""
+    }
+  };
+  renderModal();
+  loadTargetDirs();
+}
+
+function gotoTargetDir(path) {
+  if (!modal || modal.kind !== "pathpick") return;
+  modal.data.path = String(path || "").replace(/^\/+|\/+$/g, "");
+  loadTargetDirs();
+}
+
 function defaultJob(targetId) {
   return {
-    id: "", name: "", enabled: true, paths: [], target_id: targetId || "", target_path: "",
+    id: "", name: "", enabled: true, paths: [], target_id: targetId || targets()[0]?.id || "", target_path: "",
     password: "", password_confirm: "", password_file: "",
     schedule_kind: "daily", schedule_n: 1, schedule_time: "03:00", schedule_raw: "",
     schedule_cron: "0 3 * * *", retention_mode: "lastN", retention_n: 10,
@@ -1135,7 +1207,12 @@ function jobFormHtml(d) {
       <div class="field"><label>Ziel</label>
         ${targetOpts ? `<select data-mf="target_id">${targetOpts}</select>` : '<div class="notice"><b>Noch kein Ziel vorhanden.</b> Legen Sie zuerst über „Ziel“ einen Speicherort an.</div>'}
       </div>
-      <div class="field"><label>Pfad im Ziel (optional)</label><input type="text" data-mf="target_path" value="${esc(d.target_path)}" placeholder="backups/restic"></div>
+      <div class="field"><label>Pfad im Ziel (optional)</label>
+        <div style="display:flex;gap:8px">
+          <input type="text" data-mf="target_path" value="${esc(d.target_path)}" placeholder="z. B. backups/restic" style="flex:1">
+          <button class="btn ghost sm" type="button" data-pick-job-target>Wählen</button>
+        </div>
+      </div>
       <div class="field"><label>restic-Passwort</label><input type="password" data-mf="password" value="" placeholder="${d.password_file ? "leer lassen = unverändert" : "Verschlüsselungspasswort"}"></div>
       <div class="field"><label>Passwort bestätigen</label><input type="password" data-mf="password_confirm" value="" placeholder="wiederholen"></div>
     </div>
@@ -1177,6 +1254,49 @@ function renderModal() {
   } else if (modal.kind === "job") {
     inner = `<div class="modal-head"><h3>${modal.data.id ? "Sicherungsauftrag bearbeiten" : "Neuer Sicherungsauftrag"}</h3><button class="icon-btn" data-close>✕</button></div>
       ${jobFormHtml(modal.data)}`;
+  } else if (modal.kind === "pathpick") {
+    const d = modal.data;
+    const t = targetById(d.target_id);
+    const parts = d.path.split("/").filter(Boolean);
+    let acc = "", crumbs = `<span data-tp-crumb="">Wurzel</span>`;
+    for (const p of parts) {
+      acc = acc ? `${acc}/${p}` : p;
+      crumbs += ` / <span data-tp-crumb="${esc(acc)}">${esc(p)}</span>`;
+    }
+    const rows = d.entries.map(e => {
+      const used = targetPathUsers(d.target_id, e.path, d.ignore);
+      return `<div class="diritem" data-tp-dir="${esc(e.path)}">
+        <span class="ico">▸</span>
+        <span class="nm">${esc(e.name)}</span>
+        ${used.length ? `<span class="used" title="Dieser Ordner wird bereits von anderen Aufträgen genutzt">genutzt: ${esc(used.join(", "))}</span>` : ""}
+      </div>`;
+    }).join("");
+    inner = `<div class="modal-head"><h3>Ordner im Ziel wählen</h3><button class="icon-btn" data-close>✕</button></div>
+      <div class="modal-body">
+        <p class="subtitle">Ziel: <b>${esc(targetName(d.target_id))}</b> <span class="mono">${esc(t ? targetAddr(t) : "")}</span>. Wähle einen vorhandenen Ordner oder gib einen neuen Pfad ein.</p>
+        <div class="field"><label>Pfad im Ziel</label>
+          <div style="display:flex;gap:8px">
+            <input type="text" id="tp-path" value="${esc(d.path)}" placeholder="Wurzel des Ziels" style="flex:1">
+            <button class="btn ghost sm" type="button" data-tp-go>Öffnen</button>
+          </div>
+        </div>
+        <div class="crumbs">${crumbs}</div>
+        <div class="dirlist">
+          ${d.path ? `<div class="diritem" data-tp-up="1"><span class="ico">↰</span><span class="nm">Übergeordnet</span></div>` : ""}
+          ${d.loading
+            ? '<div class="empty">Ordner werden geladen …</div>'
+            : d.error
+              ? `<div class="badtext" style="font-size:12px;padding:10px">${esc(d.error)}</div>`
+              : (rows || '<div class="empty">Keine Unterordner vorhanden</div>')}
+        </div>
+        <p class="hint">Ordner anklicken, um hineinzusehen. „Diesen Pfad wählen“ übernimmt den oben eingetragenen Pfad relativ zum Ziel; leer bedeutet die Wurzel des Ziels.</p>
+        <div class="result" id="modal-result"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" data-close>Abbrechen</button>
+        <div class="grow"></div>
+        <button class="btn" id="tp-choose">Diesen Pfad wählen</button>
+      </div>`;
   } else if (modal.kind === "scan") {
     const s = scanResult || {};
     inner = `<div class="modal-head"><h3>Migration</h3><button class="icon-btn" data-close>✕</button></div>
@@ -1207,7 +1327,22 @@ function renderModal() {
   wireModal();
 }
 
-function closeModal() { modal = null; renderModal(); }
+function closeModal() {
+  if (modal && modal.kind === "pathpick" && pathPickerReturn) {
+    const back = pathPickerReturn;
+    pathPickerApply = null;
+    pathPickerReturn = null;
+    modal = back;
+    renderModal();
+    setTimeout(applyPendingConfigIfIdle, 0);
+    return;
+  }
+  pathPickerApply = null;
+  pathPickerReturn = null;
+  modal = null;
+  renderModal();
+  setTimeout(applyPendingConfigIfIdle, 0);
+}
 
 function modalFail(e) {
   const el = $("modal-result");
@@ -1297,6 +1432,29 @@ function wireModal() {
   root.querySelectorAll("[data-close]").forEach(b => b.onclick = closeModal);
   const back = root.querySelector("[data-backdrop]");
   if (back) back.onclick = (e) => { if (e.target === back) closeModal(); };
+  if (modal.kind === "pathpick") {
+    const input = root.querySelector("#tp-path");
+    const openPath = () => gotoTargetDir(input ? input.value : "");
+    const go = root.querySelector("[data-tp-go]");
+    if (go) go.onclick = openPath;
+    if (input) input.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); openPath(); } };
+    root.querySelectorAll("[data-tp-crumb]").forEach(el => el.onclick = () => gotoTargetDir(el.dataset.tpCrumb));
+    root.querySelectorAll("[data-tp-dir]").forEach(el => el.onclick = () => gotoTargetDir(el.dataset.tpDir));
+    const up = root.querySelector("[data-tp-up]");
+    if (up) up.onclick = () => gotoTargetDir(modal.data.path.split("/").slice(0, -1).join("/"));
+    const choose = root.querySelector("#tp-choose");
+    if (choose) choose.onclick = () => {
+      if (!modal || modal.kind !== "pathpick") return;
+      const value = String(modal.data.path || "").trim().replace(/^\/+|\/+$/g, "");
+      const apply = pathPickerApply;
+      const returnTo = pathPickerReturn;
+      pathPickerApply = null;
+      pathPickerReturn = null;
+      modal = returnTo || null;
+      try { if (apply) apply(value); } catch (e) { toast(String(e), true); }
+      renderModal();
+    };
+  }
   root.querySelectorAll("[data-mf]").forEach(el => {
     const f = el.dataset.mf;
     const update = () => {
@@ -1409,6 +1567,19 @@ function wireModal() {
     try { const d = await inv("pick_folder"); if (d) { modal.data.path = d; renderModal(); } }
     catch (e) { modalFail(e); }
   };
+  const pickJobTarget = root.querySelector("[data-pick-job-target]");
+  if (pickJobTarget) pickJobTarget.onclick = () => {
+    const current = modal;
+    if (!current || current.kind !== "job") return;
+    if (!current.data.target_id) return modalFail("Bitte ein Ziel auswählen");
+    openTargetPathPicker(
+      current.data.target_id,
+      current.data.target_path,
+      (p) => { current.data.target_path = p; },
+      current,
+      { kind: "restic", id: current.data.id }
+    );
+  };
   root.querySelectorAll("[data-job-act]").forEach(b => b.onclick = async () => {
     const slot = $("modal-result");
     if (slot) slot.innerHTML = '<span class="live">läuft …</span>';
@@ -1454,20 +1625,34 @@ function wireModal() {
 /* ================= Sync ================= */
 let openSync = null;
 
-function syncJob(job, idx) {
+function syncHeadHtml(job, idx) {
   const open = openSync === idx;
   const live = stSync(job.id);
   const running = !!live.active;
   const dot = !job.enabled ? "off" : running ? "" : live.failed ? "bad" : "";
   return `
-  <div class="jobhead ${open ? "open" : ""}" data-open-sync="${idx}">
+  <div class="jobhead ${open ? "open" : ""}" data-open-sync="${idx}" data-sync-head="${idx}">
     <div class="dot ${dot}"></div>
     <div class="grow">
       <div class="name">${esc(job.name || job.id)}</div>
       <div class="desc">${esc(job.source)} → ${esc(job.target_id ? targetName(job.target_id) : job.target)} · ${job.mode === "copy" ? "kopieren" : "abgleichen"} · ${esc(jobScheduleLabel(job))}${running ? " · läuft gerade" : ""}</div>
     </div>
     <span class="chev">▸</span>
-  </div>
+  </div>`;
+}
+
+function syncActionsHtml(job, idx) {
+  const running = !!stSync(job.id).active;
+  return `${running
+    ? `<button class="btn danger sm" data-cancel="sync" data-id="${esc(job.id)}">Lauf abbrechen</button>`
+    : `<button class="btn sm" data-run="sync" data-id="${esc(job.id)}">Jetzt abgleichen</button>`}
+    <button class="btn danger sm" data-del-sync="${idx}" style="margin-left:auto">Job löschen</button>`;
+}
+
+function syncJob(job, idx) {
+  const open = openSync === idx;
+  return `
+  ${syncHeadHtml(job, idx)}
   ${open ? `<div class="jobbody">
     <div class="fgrid">
       <div class="field"><label>Name</label><input type="text" data-f="name" value="${esc(job.name)}"></div>
@@ -1482,7 +1667,12 @@ function syncJob(job, idx) {
         ${targets().filter(t => t.enabled !== false).length ? `<select data-f="target_id">${targets().filter(t => t.enabled !== false).map(t => `<option value="${esc(t.id)}" ${(job.target_id || "") === t.id ? "selected" : ""}>${esc(t.name || t.id)} – ${esc(targetAddr(t))}</option>`).join("")}</select>` : '<div class="notice">Noch kein Ziel vorhanden – bitte zuerst „Ziel“ anlegen.</div>'}
         ${job.target ? `<div class="hint mono" style="margin-top:4px">${esc(job.target)}</div>` : ""}
       </div>
-      <div class="field"><label>Pfad im Ziel</label><input type="text" data-f="target_path" value="${esc(job.target_path || "")}" placeholder="media"></div>
+      <div class="field"><label>Pfad im Ziel</label>
+        <div style="display:flex;gap:8px">
+          <input type="text" data-f="target_path" value="${esc(job.target_path || "")}" placeholder="z. B. media" style="flex:1">
+          <button class="btn ghost sm" type="button" data-pick-sync-target="${idx}">Wählen</button>
+        </div>
+      </div>
       <div class="field"><label>Modus</label><select data-f="mode">
         <option value="sync" ${job.mode === "sync" ? "selected" : ""}>synchronisieren</option>
         <option value="copy" ${job.mode === "copy" ? "selected" : ""}>kopieren (nichts löschen)</option>
@@ -1496,11 +1686,8 @@ function syncJob(job, idx) {
       <div class="field"><label>Ausschlüsse (pro Zeile)</label><textarea data-f="exclude">${esc((job.exclude || []).join("\n"))}</textarea></div>
     </div>
     <label class="check"><input type="checkbox" data-f="enabled" ${job.enabled ? "checked" : ""}><span>aktiv</span></label>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
-      ${running
-        ? `<button class="btn danger sm" data-cancel="sync" data-id="${esc(job.id)}">Lauf abbrechen</button>`
-        : `<button class="btn sm" data-run="sync" data-id="${esc(job.id)}">Jetzt abgleichen</button>`}
-      <button class="btn danger sm" data-del-sync="${idx}" style="margin-left:auto">Job löschen</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px" data-sync-actions="${idx}">
+      ${syncActionsHtml(job, idx)}
     </div>
   </div>` : ""}`;
 }
@@ -1767,6 +1954,46 @@ function render() {
   wire();
 }
 
+/// Aktualisiert beim Status-Takt nur die Bereiche, die sich wirklich ändern.
+/// Formulare, Auswahl und Scrollposition bleiben dabei unangetastet.
+function refreshStatusView() {
+  statusMeta();
+  rail();
+  if (page === "overview") {
+    const v = $("view");
+    if (v) { v.innerHTML = pageOverview(); wire(); }
+    return;
+  }
+  if (page === "backup") {
+    const list = $("backup-jobs");
+    if (!list) return;
+    const jobs = cfg?.restic || [];
+    list.innerHTML = jobs.map(jobRow).join("") || '<div class="empty">Noch keine Sicherungsaufträge</div>';
+    wire();
+    return;
+  }
+  if (page === "sync") {
+    const jobs = cfg?.sync || [];
+    document.querySelectorAll("[data-sync-head]").forEach(head => {
+      const idx = Number(head.dataset.syncHead);
+      const job = jobs[idx];
+      if (!job) return;
+      const tpl = document.createElement("div");
+      tpl.innerHTML = syncHeadHtml(job, idx);
+      const next = tpl.firstElementChild;
+      if (next) head.replaceWith(next);
+    });
+    document.querySelectorAll("[data-sync-actions]").forEach(slot => {
+      const idx = Number(slot.dataset.syncActions);
+      const job = jobs[idx];
+      if (!job) return;
+      slot.innerHTML = syncActionsHtml(job, idx);
+    });
+    wire();
+  }
+  // Wiederherstellen, Verlauf und Einstellungen hängen nicht am Live-Status.
+}
+
 function readForm(container, base) {
   const out = JSON.parse(JSON.stringify(base || {}));
   container.querySelectorAll("[data-f]").forEach(el => {
@@ -1834,8 +2061,9 @@ async function doRun(kind, id) {
   try {
     await inv("run_job", { kind, id });
     toast("gestartet");
-    await loadFast(); render();
-    setTimeout(async () => { await loadFast(); render(); }, 1500);
+    syncActiveTimer(true);
+    await loadFast(); wasActive = activeKeys(st); render();
+    setTimeout(async () => { await loadFast(); wasActive = activeKeys(st); syncActiveTimer(wasActive.size > 0); render(); }, 1500);
   } catch (e) { toast(String(e), true); }
 }
 
@@ -1843,8 +2071,8 @@ async function doCancel(kind, id) {
   try {
     const stopped = await inv("cancel_job", { kind, id });
     toast(stopped ? "Lauf abgebrochen" : "Es läuft gerade nichts");
-    await loadFast(); render();
-    setTimeout(async () => { await loadFull(true); render(); }, 1200);
+    await loadFast(); wasActive = activeKeys(st); syncActiveTimer(wasActive.size > 0); render();
+    setTimeout(async () => { await loadFull(true); wasActive = activeKeys(st); syncActiveTimer(wasActive.size > 0); render(); }, 1200);
   } catch (e) { toast(String(e), true); }
 }
 
@@ -1929,6 +2157,20 @@ function wire() {
       cfg = await inv("config_save", { cfg });
       await loadCfg(); openSync = idx; toast("Quelle gesetzt"); render();
     } catch (e) { toast(String(e), true); }
+  });
+
+  document.querySelectorAll("[data-pick-sync-target]").forEach(b => b.onclick = () => {
+    const idx = Number(b.dataset.pickSyncTarget);
+    collectSync();
+    const job = cfg.sync[idx];
+    if (!job) return;
+    if (!job.target_id) return toast("Bitte zuerst ein Ziel auswählen", true);
+    openTargetPathPicker(job.target_id, job.target_path, (p) => {
+      const cur = cfg.sync[idx];
+      if (cur) cur.target_path = p;
+      openSync = idx;
+      render();
+    }, null, { kind: "sync", id: job.id });
   });
 
   document.querySelectorAll("[data-filter]").forEach(b => b.onclick = () => { filter = b.dataset.filter; render(); });
@@ -2105,32 +2347,97 @@ function activeKeys(s) {
 }
 
 let wasActive = new Set();
-let fastBusy = false;
-let fullBusy = false;
+let statusBusy = false;
+let statusAgain = false;
+let configBusy = false;
+let configReloadPending = false;
+let activeTimer = null;
 
-async function tickFast() {
-  if (fastBusy) return;
-  fastBusy = true;
+/// Fortschritt eines laufenden Jobs. Der Timer existiert ausschließlich,
+/// solange ein Lauf aktiv ist; im Leerlauf gibt es keine Abfragen.
+const ACTIVE_REFRESH_MS = 10000;
+
+function syncActiveTimer(active) {
+  if (active && !activeTimer) {
+    activeTimer = setInterval(() => { handleStatusChanged(); }, ACTIVE_REFRESH_MS);
+  } else if (!active && activeTimer) {
+    clearInterval(activeTimer);
+    activeTimer = null;
+  }
+}
+
+function pageIsBeingEdited() {
+  const view = $("view");
+  const el = document.activeElement;
+  return !!(view && el && view.contains(el) && ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
+}
+
+function collectCurrentPage() {
+  if (page === "backup") collectRestic();
+  else if (page === "sync") collectSync();
+  else if (page === "settings") readSettings();
+}
+
+async function reloadConfigFromDisk() {
+  if (configBusy) { configReloadPending = true; return; }
+  configBusy = true;
+  configReloadPending = false;
+  try {
+    await loadCfg();
+    await loadRcloneConfigs();
+    render();
+  } catch (e) {
+    toast(String(e), true);
+  } finally {
+    configBusy = false;
+    applyPendingConfigIfIdle();
+  }
+}
+
+async function handleConfigChanged() {
+  // Offene Eingaben und Dialoge nicht unter dem Nutzer wegziehen.
+  if (modal || pageIsBeingEdited()) {
+    configReloadPending = true;
+    return;
+  }
+  await reloadConfigFromDisk();
+}
+
+function applyPendingConfigIfIdle() {
+  if (!configReloadPending || configBusy || modal || pageIsBeingEdited()) return;
+  handleConfigChanged();
+}
+
+async function handleStatusChanged() {
+  if (statusBusy) { statusAgain = true; return; }
+  statusBusy = true;
   try {
     await loadFast();
     const now = activeKeys(st);
     let ended = false;
     for (const k of wasActive) if (!now.has(k)) ended = true;
     wasActive = now;
+    syncActiveTimer(now.size > 0);
     // Gerade fertig geworden: Snapshot sofort neu holen statt auf den Cache zu warten.
     if (ended) await loadFull(true);
-    render();
-  } finally { fastBusy = false; }
+    collectCurrentPage();
+    refreshStatusView();
+    applyPendingConfigIfIdle();
+  } finally {
+    statusBusy = false;
+    if (statusAgain) { statusAgain = false; handleStatusChanged(); }
+  }
 }
 
-async function tickFull() {
-  if (fullBusy) return;
-  fullBusy = true;
+async function setupEvents() {
+  const api = window.__TAURI__?.event;
+  if (!api) return;
   try {
-    await loadFull(false);
-    wasActive = activeKeys(st);
-    render();
-  } finally { fullBusy = false; }
+    await api.listen("backsync-config-changed", () => { handleConfigChanged(); });
+    await api.listen("backsync-status-changed", () => { handleStatusChanged(); });
+  } catch (e) {
+    toast("Ereignisüberwachung nicht verfügbar – bitte bei Bedarf neu laden", true);
+  }
 }
 
 async function boot() {
@@ -2139,13 +2446,15 @@ async function boot() {
   await loadRcloneConfigs();
   await loadFast();
   wasActive = activeKeys(st);
+  syncActiveTimer(wasActive.size > 0);
   render();
   inv("ready").catch(() => {});
   await loadFull(false);
   wasActive = activeKeys(st);
+  syncActiveTimer(wasActive.size > 0);
   render();
-  setInterval(tickFast, 10000);
-  setInterval(tickFull, 45000);
+  await setupEvents();
+  document.addEventListener("focusout", () => setTimeout(applyPendingConfigIfIdle, 0));
 }
 boot();
 </script>
