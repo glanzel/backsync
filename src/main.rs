@@ -8,6 +8,7 @@ mod schedule;
 mod status;
 mod units;
 mod vault;
+mod watch;
 
 use config::Config;
 use serde::Serialize;
@@ -117,6 +118,19 @@ async fn rclone_authorize(provider: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || vault::rclone_authorize(&provider))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn target_dirs(
+    target_id: String,
+    path: Option<String>,
+) -> Result<Vec<vault::TargetDir>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = config::load();
+        vault::target_dirs(&cfg, &target_id, path.as_deref().unwrap_or(""))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1105,6 +1119,7 @@ fn run_ui() {
         .setup(|app| {
             use tauri::Manager;
             let window = app.get_webview_window("main");
+            watch::start(app.handle().clone());
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(1500));
                 if let Some(w) = window {
@@ -1126,6 +1141,7 @@ fn run_ui() {
             rclone_remotes,
             rclone_configs,
             rclone_authorize,
+            target_dirs,
             system_scan,
             system_import,
             migrate,

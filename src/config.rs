@@ -1208,7 +1208,7 @@ pub fn resolved_restic_job(cfg: &Config, job: &ResticJob, vault_id: Option<&str>
     j
 }
 
-fn join_target(base: &str, sub: &str) -> String {
+pub fn join_target(base: &str, sub: &str) -> String {
     let base = base.trim().trim_end_matches('/');
     let sub = sub.trim().trim_start_matches('/');
     if sub.is_empty() {
