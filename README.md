@@ -253,10 +253,14 @@ With systemd, cron schedules are mapped to valid intervals (`1h`, `24h`,
 
 ### Desktop UI
 
-Six areas: **Overview**, **Backup**, **Sync**, **Restore**, **History**,
+Six areas: **Overview**, **Jobs**, **Targets**, **Restore**, **History**,
 **Settings** – with top navigation, a timeline of recent runs, headline
-figures, and filter tabs. **Backup** separates backup jobs and targets; the
-sync page uses the same target list. The UI does not poll on a fixed interval:
+figures, and filter tabs. **Overview** shows a compact, read-only list of all
+jobs. Work happens under **Jobs**: the tabs filter All, Backups, and Sync;
+“New Backup” and “New Sync” open the same layout with shared fields (name,
+source, target, path, schedule, excludes) plus only the type-specific extras.
+Targets are managed exclusively under **Targets**. The UI does not poll on a
+fixed interval:
 the configuration, rclone configuration, and state directories are watched
 via inotify. Runs are detected through their PID files; only while a run is
 active is progress refreshed every 10 seconds. Idle load is therefore
@@ -269,13 +273,14 @@ practically zero, without continuously watching log files.
   OAuth backends can sign in through the browser. No manual `rclone config` is
   required. Passwords and tokens use password fields with a show button; rclone
   stores them obscured again on save. Targets store no restic password.
-- **Create a backup job**: collect sources, choose target and path within the
-  target (existing folders in the target are shown for selection), set the
-  restic password (new or an existing password file), choose a schedule
-  (presets or a custom cron expression) and retention.
-- **Sync job**: choose source, target, and path within the target from the
-  same list; existing folders in the target can be browsed. Folders already
-  used by other jobs are marked. No restic password needed.
+- **Create a backup job**: under **Jobs**, use “New Backup” to collect sources,
+  choose target and path within the target (existing folders in the target are
+  shown for selection), set the restic password (new or an existing password
+  file), choose a schedule (presets or a custom cron expression) and retention.
+- **Sync job**: under **Jobs**, use “New Sync” to choose source, target, and
+  path within the target from the same list; existing folders in the target can
+  be browsed. Folders already used by other jobs are marked. No restic password
+  needed.
 - **Migration**: rclone targets, old paths, and foreign restic/rclone cron
   lines are adopted; imported jobs start out disabled.
 - Start runs by hand and cancel them again. Cancelling stops `systemctl stop`

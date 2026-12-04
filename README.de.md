@@ -261,11 +261,15 @@ Bei systemd werden die Cron-Zeitpläne als gültige Intervalle abgebildet
 
 ### Oberfläche
 
-Sechs Bereiche: **Übersicht**, **Backup**, **Sync**, **Wiederherstellen**,
+Sechs Bereiche: **Übersicht**, **Jobs**, **Ziele**, **Wiederherstellen**,
 **Verlauf**, **Einstellungen** – mit Top-Navigation, Zeitleiste der letzten
-Läufe, Kennzahlen in der Kopfzeile und Filter-Reitern. Der Bereich
-**Backup** trennt Sicherungsaufträge und Ziele; die Sync-Seite verwendet
-dieselbe Zielliste. Die Oberfläche fragt den Status nicht im Takt ab:
+Läufe, Kennzahlen in der Kopfzeile und Filter-Reitern. Die **Übersicht** zeigt
+eine kompakte, schreibgeschützte Liste aller Jobs. Bearbeitet wird unter
+**Jobs**: Die Reiter filtern nach Alle, Backups und Sync; „Neues Backup“ und
+„Neuer Sync“ öffnen denselben Aufbau mit gemeinsamen Feldern (Name, Quelle,
+Ziel, Pfad, Zeitplan, Ausschlüsse) und nur typspezifischen Ergänzungen. Ziele
+werden ausschließlich unter **Ziele** verwaltet. Die Oberfläche fragt den
+Status nicht im Takt ab:
 Konfiguration, rclone-Konfiguration und Zustandsordner werden per inotify
 beobachtet. Läufe werden über ihre PID-Dateien erkannt; nur solange ein Lauf
 aktiv ist, wird der Fortschritt alle 10 Sekunden aktualisiert. Dadurch bleibt
@@ -280,14 +284,15 @@ beobachten.
   an. Ein manuelles `rclone config` ist nicht nötig. Passwörter und Tokens
   stehen als Passwortfeld mit Anzeigen-Schaltfläche bereit; rclone legt sie
   beim Speichern wieder verdeckt ab. Ziele speichern kein restic-Passwort.
-- **Sicherungsauftrag** anlegen: Quellen sammeln, Ziel und Pfad im Ziel wählen
-  (die vorhandenen Ordner im Ziel werden zum Auswählen angezeigt), restic-
-  Passwort setzen (neu oder vorhandene Passwortdatei), Zeitplan
-  (Vorgaben oder eigener Cron-Ausdruck) und Aufbewahrung festlegen.
-- **Sync-Auftrag**: Quelle, Ziel und Pfad im Ziel aus derselben Zielliste
-  wählen; vorhandene Ordner im Ziel lassen sich durchsuchen. Bereits von
-  anderen Aufträgen genutzte Ordner werden markiert. Kein restic-Passwort
-  nötig.
+- **Sicherungsauftrag** anlegen: unter **Jobs** über „Neues Backup“ Quellen
+  sammeln, Ziel und Pfad im Ziel wählen (die vorhandenen Ordner im Ziel werden
+  zum Auswählen angezeigt), restic-Passwort setzen (neu oder vorhandene
+  Passwortdatei), Zeitplan (Vorgaben oder eigener Cron-Ausdruck) und
+  Aufbewahrung festlegen.
+- **Sync-Auftrag**: unter **Jobs** über „Neuer Sync“ Quelle, Ziel und Pfad im
+  Ziel aus derselben Zielliste wählen; vorhandene Ordner im Ziel lassen sich
+  durchsuchen. Bereits von anderen Aufträgen genutzte Ordner werden markiert.
+  Kein restic-Passwort nötig.
 - **Migration**: rclone-Ziele, alte Pfade sowie fremde restic-/rclone-
   Cronzeilen werden übernommen; importierte Aufträge sind zunächst deaktiviert.
 - Läufe per Hand starten und wieder abbrechen. Abbrechen stoppt bei

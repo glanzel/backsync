@@ -398,14 +398,15 @@ let page = "overview";
 let cfg = null;
 let st = null;
 let filter = "all";
+let jobFilter = "all";
 let modal = null;
 let scanResult = null;
 let rcloneConfigs = {};
 
 const pages = [
   ["overview", "Übersicht"],
-  ["backup", "Backup"],
-  ["sync", "Sync"],
+  ["jobs", "Jobs"],
+  ["targets", "Ziele"],
   ["restore", "Wiederherstellen"],
   ["history", "Verlauf"],
   ["settings", "Einstellungen"]
@@ -615,54 +616,54 @@ function rail() {
   $("rail").querySelectorAll("[data-jump]").forEach(el => el.onclick = () => goto(el.dataset.jump));
 }
 
-/* ================= Übersicht ================= */
-function jobRows() {
-  const s = st || {};
-  const rows = [];
-  for (const j of (s.restic || [])) {
-    const snap = j.snapshot;
-    const bad = j.failed;
-    const snapText = snap
-      ? ` · letzter Snapshot ${esc(snap.time)} · ${esc(snap.size)}`
-      : (s.partial ? " · Snapshots werden geladen …" : "");
-    rows.push({
-      kind: "backup",
-      dot: !j.enabled ? "off" : bad ? "bad" : j.active ? "" : "warn",
-      title: j.name,
-      sub: `${j.paths.length} Ordner · ${esc(j.repository)}${snapText}${j.error ? " · " + esc(j.error) : ""}`,
-      when: j.active ? "läuft" : (j.last || "–"),
-      prog: j.progress || "",
-      run: ["restic", j.id],
-      active: !!j.active,
-      log: j.tail,
-    });
+/* ================= Gemeinsame Job-Helfer ================= */
+function allJobEntries() {
+  const out = [];
+  for (const j of (cfg?.restic || [])) out.push({ kind: "restic", job: j });
+  for (const j of (cfg?.sync || [])) out.push({ kind: "sync", job: j });
+  return out;
+}
+function jobLive(kind, job) { return kind === "restic" ? stRestic(job.id) : stSync(job.id); }
+function jobTypeLabel(kind) { return kind === "restic" ? "Backup" : "Sync"; }
+function jobSourcesText(kind, job) {
+  const list = kind === "restic" ? (job.paths || []) : [job.source].filter(Boolean);
+  return list.length ? list.join(", ") : "keine Quelle";
+}
+function jobTargetText(kind, job) {
+  let base;
+  if (kind === "restic") {
+    const names = jobTargetNames(job);
+    base = names.length ? names.join(", ") : "kein Ziel";
+  } else {
+    base = job.target_id ? targetName(job.target_id) : (job.target || "kein Ziel");
   }
-  for (const j of (s.sync || [])) {
-    const bad = j.failed;
-    rows.push({
-      kind: "sync",
-      dot: !j.enabled ? "off" : bad ? "bad" : j.active ? "" : "warn",
-      title: j.name,
-      sub: `${esc(j.source)} → ${esc(j.target)} · ${j.mode === "copy" ? "kopieren" : "abgleichen"}`,
-      when: j.active ? "läuft" : (j.last || "–"),
-      prog: j.progress || "",
-      run: ["sync", j.id],
-      active: !!j.active,
-      log: j.tail,
-    });
-  }
-  return rows;
+  return job.target_path ? `${base} · ${job.target_path}` : base;
+}
+function jobLastRun(kind, job) {
+  const live = jobLive(kind, job);
+  return live.active ? "läuft" : (live.last || "–");
+}
+function jobDot(kind, job) {
+  const live = jobLive(kind, job);
+  return !job.enabled ? "off" : live.active ? "" : live.failed ? "bad" : "";
+}
+function jobSubText(kind, job) {
+  const live = jobLive(kind, job);
+  const parts = [jobSourcesText(kind, job), jobTargetText(kind, job), jobScheduleLabel(job)];
+  if (kind === "sync") parts.push(job.mode === "copy" ? "kopieren" : "abgleichen");
+  if (kind === "sync" && job.watch) parts.push(live.watch?.active ? "Wächter aktiv" : "inotify");
+  if (live.active) parts.push("läuft gerade");
+  if (live.error) parts.push(live.error);
+  return parts.map(esc).join(" · ");
 }
 
+/* ================= Übersicht ================= */
 function overviewRows() {
-  const s = st || {};
-  let rows = jobRows();
-  if (filter === "backup") rows = rows.filter(r => r.kind === "backup");
-  if (filter === "sync") rows = rows.filter(r => r.kind === "sync");
-  if (filter === "issues") rows = rows.filter(r => r.dot === "bad" || r.dot === "warn");
+  let entries = allJobEntries();
+  if (filter === "issues") entries = entries.filter(({ kind, job }) => jobDot(kind, job) === "bad");
   if (filter === "checks") {
-    const checks = (st.checks || []);
-    if (!checks.length) return `<div class="empty">Noch keine Prüfungen – starte sie im Backup-Bereich eines Jobs.</div>`;
+    const checks = (st?.checks || []);
+    if (!checks.length) return `<div class="empty">Noch keine Prüfungen – starte sie im Job-Dialog eines Backups.</div>`;
     return `<div class="rowlist">${checks.map(c => `
       <div class="row">
         <div class="dot ${c.status === "failed" ? "bad" : ""}"></div>
@@ -672,21 +673,16 @@ function overviewRows() {
         <div class="act"></div>
       </div>`).join("")}</div>`;
   }
-  if (!rows.length) return `<div class="empty">Keine Einträge${filter === "checks" ? " – Prüfungen startest du unter Backup" : ""}</div>`;
-  return `<div class="rowlist">${rows.map(r => `
-    <div class="row">
-      <div class="dot ${r.dot}"></div>
+  if (!entries.length) return `<div class="empty">Keine Einträge${filter === "issues" ? " – alles in Ordnung" : ""}</div>`;
+  return `<div class="rowlist">${entries.map(({ kind, job }) => `
+    <div class="row" data-job-link="${kind}" style="cursor:pointer">
+      <div class="dot ${jobDot(kind, job)}"></div>
       <div class="main">
-        <div class="title">${esc(r.title)}</div>
-        <div class="sub">${r.sub}</div>
-        ${r.prog ? `<div class="prog">${esc(r.prog)}</div>` : ""}
+        <div class="title">${esc(job.name || job.id)} <span class="badge">${jobTypeLabel(kind)}</span></div>
+        <div class="sub">${jobSubText(kind, job)}</div>
       </div>
-      <div class="when">${esc(r.when)}</div>
-      <div class="act">
-        ${r.active
-          ? `<button class="btn danger sm" data-cancel="${r.run[0]}" data-id="${esc(r.run[1])}">Abbrechen</button>`
-          : `<button class="btn quiet sm" data-run="${r.run[0]}" data-id="${esc(r.run[1])}">Starten</button>`}
-      </div>
+      <div class="when">${esc(jobLastRun(kind, job))}</div>
+      <div class="act"></div>
     </div>`).join("")}</div>`;
 }
 
@@ -699,8 +695,7 @@ function pageOverview() {
     ? `<div class="alarmbar"><div><b>Aktueller Alarm</b>${esc(s.alarm)}</div></div>` : "";
 
   const tabs = [
-    ["all", "Alle"], ["backup", "Backups"], ["sync", "Sync"],
-    ["checks", "Prüfungen"], ["issues", "Probleme"]
+    ["all", "Alle"], ["issues", "Probleme"], ["checks", "Prüfungen"]
   ].map(([id, l]) => `<button data-filter="${id}" class="${filter === id ? "on" : ""}">${l}</button>`).join("");
 
   return `
@@ -731,32 +726,61 @@ function pageOverview() {
   `;
 }
 
-/* ================= Backup ================= */
-function jobRow(job) {
-  const live = stRestic(job.id);
+/* ================= Jobs ================= */
+function jobRow(kind, job) {
+  const live = jobLive(kind, job);
   const running = !!live.active;
-  const dot = !job.enabled ? "off" : running ? "" : live.failed ? "bad" : "";
-  const vaultNames = jobTargetNames(job);
-  const vaultText = vaultNames.length
-    ? (vaultNames.length === 1 ? vaultNames[0] : `${vaultNames.length} Ziele`)
-    : "kein Ziel";
-  const sources = (job.paths || []).map(esc).join(", ") || "keine Quelle";
+  const dot = jobDot(kind, job);
+  const target = jobTargetText(kind, job);
+  const sources = jobSourcesText(kind, job);
+  const editAttr = kind === "restic" ? "data-edit-job" : "data-edit-sync";
+  const copyAttr = kind === "restic" ? "data-copy-job" : "data-copy-sync";
+  const delAttr = kind === "restic" ? "data-del-job" : "data-del-sync";
   return `<div class="jobrow">
     <div class="dot ${dot}"></div>
     <div>
-      <div class="title">${esc(job.name || job.id)}</div>
-      <div class="sub"><b>${esc(sources)}</b> · ${esc(vaultText)} · ${esc(jobScheduleLabel(job))}${running ? " · läuft gerade" : ""}${live.error ? " · " + esc(live.error) : ""}</div>
+      <div class="title">${esc(job.name || job.id)} <span class="badge">${jobTypeLabel(kind)}</span></div>
+      <div class="sub"><b>${esc(sources)}</b> → ${esc(target)} · ${esc(jobScheduleLabel(job))}${kind === "sync" && job.mode === "copy" ? " · kopieren" : ""}${running ? " · läuft gerade" : ""}${live.error ? " · " + esc(live.error) : ""}</div>
     </div>
     <div class="when"><span class="lbl">Letzter Lauf</span>${esc(running ? "läuft" : (live.last || "–"))}</div>
     <div class="acts">
       ${running
-        ? `<button class="btn danger sm" data-cancel="restic" data-id="${esc(job.id)}">Abbrechen</button>`
-        : `<button class="btn sm" data-run="restic" data-id="${esc(job.id)}" ${job.enabled ? "" : "disabled"}>Jetzt sichern</button>`}
-      <button class="btn ghost sm" data-edit-job="${esc(job.id)}">Bearbeiten</button>
-      <button class="btn ghost sm" data-copy-job="${esc(job.id)}">Kopieren</button>
-      <button class="btn danger sm" data-del-job="${esc(job.id)}">Löschen</button>
+        ? `<button class="btn danger sm" data-cancel="${kind}" data-id="${esc(job.id)}">Abbrechen</button>`
+        : `<button class="btn sm" data-run="${kind}" data-id="${esc(job.id)}" ${job.enabled ? "" : "disabled"}>${kind === "restic" ? "Jetzt sichern" : "Jetzt abgleichen"}</button>`}
+      <button class="btn ghost sm" ${editAttr}="${esc(job.id)}">Bearbeiten</button>
+      <button class="btn ghost sm" ${copyAttr}="${esc(job.id)}">Kopieren</button>
+      <button class="btn danger sm" ${delAttr}="${esc(job.id)}">Löschen</button>
     </div>
   </div>`;
+}
+
+function jobsListHtml() {
+  const entries = allJobEntries().filter(({ kind }) =>
+    jobFilter === "all" ||
+    (jobFilter === "backup" && kind === "restic") ||
+    (jobFilter === "sync" && kind === "sync"));
+  if (!entries.length) {
+    return `<div class="empty">${jobFilter === "backup" ? "Noch keine Backup-Jobs" : jobFilter === "sync" ? "Noch keine Sync-Jobs" : "Noch keine Jobs – legen Sie ein Backup oder einen Sync an."}</div>`;
+  }
+  return entries.map(({ kind, job }) => jobRow(kind, job)).join("");
+}
+
+function pageJobs() {
+  const tabs = [["all", "Alle"], ["backup", "Backups"], ["sync", "Sync"]]
+    .map(([id, l]) => `<button data-job-filter="${id}" class="${jobFilter === id ? "on" : ""}">${l}</button>`).join("");
+  return `
+    <div class="hero pagehead">
+      <div class="grow">
+        <h2>Jobs</h2>
+        <p>Backups und Syncs an einem Ort – mit demselben Aufbau, derselben Liste und denselben Aktionen.</p>
+      </div>
+      <button class="btn ghost" id="import-system">Migration</button>
+      <button class="btn ghost" id="new-backup">Neues Backup</button>
+      <button class="btn" id="new-sync">Neuer Sync</button>
+    </div>
+    <div class="tabs">${tabs}</div>
+    <div id="jobs-list">${jobsListHtml()}</div>
+  `;
 }
 
 function targetCard(v) {
@@ -784,34 +808,19 @@ function targetCard(v) {
   </div>`;
 }
 
-function pageBackup() {
-  const jobs = cfg?.restic || [];
+/* ================= Ziele ================= */
+function pageTargets() {
   const vs = targets();
   return `
     <div class="hero pagehead">
       <div class="grow">
-        <h2>Backup</h2>
-        <p>Sichern Sie Ihre Daten in Ziele; restic verschlüsselt die Snapshots. Die Angaben werden nach restic, rclone und cron übersetzt.</p>
+        <h2>Ziele</h2>
+        <p>Gemeinsame Speicherorte für Backup und Sync. Hier werden Verbindungen und rclone-Zugangsdaten verwaltet.</p>
       </div>
-      <button class="btn ghost" id="import-system">Migration</button>
-      <button class="btn" id="new-restic">Sicherungsauftrag</button>
-      <button class="btn ghost" id="new-target">Ziel</button>
-    </div>
-
-    <div class="secbar">
-      <h3>Sicherungsaufträge</h3>
-      <span class="hint">Erstellen Sie Snapshots Ihrer Daten.</span>
-      <div class="grow"></div>
-    </div>
-    <div id="backup-jobs">${jobs.map(jobRow).join("") || '<div class="empty">Noch keine Sicherungsaufträge</div>'}</div>
-
-    <div class="secbar">
-      <h3>Ziele</h3>
-      <span class="hint">Gemeinsame Speicherziele für Backup und Sync.</span>
-      <div class="grow"></div>
+      <button class="btn" id="new-target">Neues Ziel</button>
     </div>
     <div class="vaultgrid">${vs.map(targetCard).join("") || '<div class="empty">Noch keine Ziele – legen Sie zuerst ein Ziel an.</div>'}</div>
-    <p class="hint">Ziele enthalten nur den Speicherort und ggf. rclone-Zugangsdaten. Das restic-Passwort gehört zum jeweiligen Backup-Auftrag. Die Konfiguration bleibt lesbar und per CLI nutzbar.</p>
+    <p class="hint">Ziele enthalten nur den Speicherort und ggf. rclone-Zugangsdaten. Das restic-Passwort gehört zum jeweiligen Backup-Job. Die Konfiguration bleibt lesbar und per CLI nutzbar.</p>
   `;
 }
 
@@ -1015,13 +1024,63 @@ function jobToData(j) {
 }
 async function openJob(id, copy) {
   const j = id ? (cfg.restic || []).find(x => x.id === id) : null;
-  modal = { kind: "job", mode: j ? "edit" : "new", data: jobToData(j) };
+  modal = { kind: "job", jobType: "restic", mode: j ? "edit" : "new", data: jobToData(j) };
   if (copy && j) {
     modal.mode = "new";
     modal.data.id = "";
     modal.data.name = `${j.name} (Kopie)`;
   }
   renderModal();
+}
+
+function defaultSync() {
+  return {
+    id: "", name: "", enabled: true, source: "",
+    target_id: targets()[0]?.id || "", target_path: "", target: "",
+    mode: "sync", watch: true, watch_debounce: "5s", watch_fallback: "cron",
+    schedule_kind: "hours", schedule_n: 6, schedule_time: "03:00", schedule_raw: "",
+    schedule_cron: "0 */6 * * *",
+    startup: "2min", timeout: "24h", backup_dir: ".deleted/{timestamp}",
+    exclude: [".deleted/**"], extra_flags: [], transfers: 4, checkers: 8
+  };
+}
+function syncToData(j) {
+  const d = defaultSync();
+  if (!j) return d;
+  const cron = jobCron(j);
+  const p = presetFromCron(cron);
+  Object.assign(d, {
+    id: j.id || "", name: j.name || "", enabled: !!j.enabled,
+    source: j.source || "", target_id: j.target_id || "", target_path: j.target_path || "",
+    target: j.target || "", mode: j.mode === "copy" ? "copy" : "sync",
+    watch: j.watch !== false, watch_debounce: j.watch_debounce || "5s",
+    watch_fallback: j.watch_fallback || "cron",
+    schedule_kind: p.kind, schedule_n: p.n || 1, schedule_time: p.time || "03:00",
+    schedule_raw: cron, schedule_cron: cron,
+    startup: j.startup || "2min", timeout: j.timeout || "24h",
+    backup_dir: j.backup_dir || "", exclude: [...(j.exclude || [])],
+    extra_flags: [...(j.extra_flags || [])],
+    transfers: j.transfers ?? 4, checkers: j.checkers ?? 8
+  });
+  return d;
+}
+async function openSyncJob(id, copy) {
+  const j = id ? (cfg.sync || []).find(x => x.id === id) : null;
+  modal = { kind: "job", jobType: "sync", mode: j ? "edit" : "new", data: syncToData(j) };
+  if (copy && j) {
+    modal.mode = "new";
+    modal.data.id = "";
+    modal.data.name = `${j.name} (Kopie)`;
+  }
+  renderModal();
+}
+function nextSyncId(name) {
+  const base = String(name || "").toLowerCase()
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "sync";
+  let id = base, n = 2;
+  while ((cfg.sync || []).some(j => j.id === id)) id = `${base}-${n++}`;
+  return id;
 }
 
 const STORAGE_TYPES = [
@@ -1185,49 +1244,86 @@ function scheduleHtml(d) {
   <p class="hint" style="margin:2px 0 12px">Ergebnis: <b>${esc(cron ? describeCron(cron) : "nur manuell")}</b> <span class="mono">${esc(cron || "")}</span></p>`;
 }
 
-function jobFormHtml(d) {
+function targetSelectHtml(d) {
+  const list = targets().filter(t => t.enabled !== false);
+  const opts = list.map(t => `<option value="${esc(t.id)}" ${d.target_id === t.id ? "selected" : ""}>${esc(t.name || t.id)} – ${esc(targetAddr(t))}</option>`).join("");
+  if (!list.length && !d.target_id) {
+    return '<div class="notice"><b>Noch kein Ziel vorhanden.</b> Legen Sie zuerst unter „Ziele“ einen Speicherort an.</div>';
+  }
+  const placeholder = d.target_id ? "" : '<option value="" selected disabled>Ziel wählen …</option>';
+  const missing = d.target_id && !list.some(t => t.id === d.target_id)
+    ? `<option value="${esc(d.target_id)}" selected>${esc(d.target_id)} (nicht in rclone gefunden)</option>`
+    : "";
+  return `<select data-mf="target_id">${placeholder}${missing}${opts}</select>`;
+}
+
+function jobHeadFieldsHtml(d) {
+  return `<div class="fgrid">
+    <div class="field"><label>Name</label><input type="text" data-mf="name" value="${esc(d.name)}" placeholder="z. B. Dokumente"></div>
+    <div class="field"><label>Timeout</label><input type="text" data-mf="timeout" value="${esc(d.timeout)}" placeholder="12h"></div>
+  </div>`;
+}
+
+function jobTargetFieldsHtml(d) {
+  return `<div class="fgrid">
+    <div class="field"><label>Ziel</label>${targetSelectHtml(d)}</div>
+    <div class="field"><label>Pfad im Ziel (optional)</label>
+      <div style="display:flex;gap:8px">
+        <input type="text" data-mf="target_path" value="${esc(d.target_path || "")}" placeholder="z. B. backups/restic" style="flex:1">
+        <button class="btn ghost sm" type="button" data-pick-job-target>Wählen</button>
+      </div>
+    </div>
+  </div>
+  <p class="hint" style="margin:-6px 0 12px">Das Ziel ist der gemeinsame Speicherort (rclone-Remote oder lokaler Ordner). Der Pfad darin gehört zum Job, damit mehrere Jobs dasselbe Ziel nutzen können.</p>`;
+}
+
+function jobExcludeFieldHtml(d) {
+  return `<div class="field"><label>Ausschlüsse (eine Regel pro Zeile)</label><textarea data-mf="exclude">${esc((d.exclude || []).join("\n"))}</textarea></div>`;
+}
+
+function jobEnabledCheckHtml(d) {
+  return `<label class="check"><input type="checkbox" data-mf="enabled" ${d.enabled ? "checked" : ""}><span>Aktiviert – die automatische Zeitplanung führt diesen Job aus</span></label>`;
+}
+
+function resticSourcesHtml(d) {
   const sourceChips = d.paths.map((p, i) => `<span class="chip">${esc(p)}<button type="button" data-rm-source="${i}" title="Entfernen">×</button></span>`).join("");
-  const targetOpts = targets().filter(t => t.enabled !== false).map(t => `<option value="${esc(t.id)}" ${d.target_id === t.id ? "selected" : ""}>${esc(t.name || t.id)} – ${esc(targetAddr(t))}</option>`).join("");
+  return `<div class="chips">${sourceChips || '<span class="hint" style="margin:0">Noch keine Quelle</span>'}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <input type="text" id="job-source-input" placeholder="/pfad/zum/ordner" style="flex:1;min-width:200px">
+      <button class="btn ghost sm" type="button" data-add-source>Hinzufügen</button>
+      <button class="btn ghost sm" type="button" data-pick-source>Durchsuchen</button>
+    </div>`;
+}
+
+function syncSourceHtml(d) {
+  return `<div style="display:flex;gap:8px">
+    <input type="text" data-mf="source" value="${esc(d.source)}" placeholder="/pfad/zum/ordner" style="flex:1">
+    <button class="btn ghost sm" type="button" data-pick-sync-source>Durchsuchen</button>
+  </div>`;
+}
+
+function jobFormHtml(d) {
   return `
   <div class="modal-body">
-    <p class="subtitle">Ein Backup-Auftrag sichert eine oder mehrere Quellen in ein Ziel. Das restic-Passwort gehört zum Auftrag und verschlüsselt das Repository im Ziel.</p>
+    <p class="subtitle">Ein Backup-Job sichert eine oder mehrere Quellen in ein Ziel. Das restic-Passwort gehört zum Job und verschlüsselt das Repository im Ziel.</p>
+    ${jobHeadFieldsHtml(d)}
+    <div class="field"><label>Quelldaten</label>${resticSourcesHtml(d)}</div>
+    ${jobTargetFieldsHtml(d)}
     <div class="fgrid">
-      <div class="field"><label>Name</label><input type="text" data-mf="name" value="${esc(d.name)}" placeholder="z. B. Dokumente"></div>
-      <div class="field"><label>Timeout</label><input type="text" data-mf="timeout" value="${esc(d.timeout)}" placeholder="12h"></div>
-    </div>
-    <div class="field"><label>Quelldaten</label>
-      <div class="chips">${sourceChips || '<span class="hint" style="margin:0">Noch keine Quelle</span>'}</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <input type="text" id="job-source-input" placeholder="/pfad/zum/ordner" style="flex:1;min-width:200px">
-        <button class="btn ghost sm" type="button" data-add-source>Hinzufügen</button>
-        <button class="btn ghost sm" type="button" data-pick-source>Durchsuchen</button>
-      </div>
-    </div>
-    <div class="fgrid">
-      <div class="field"><label>Ziel</label>
-        ${targetOpts ? `<select data-mf="target_id">${targetOpts}</select>` : '<div class="notice"><b>Noch kein Ziel vorhanden.</b> Legen Sie zuerst über „Ziel“ einen Speicherort an.</div>'}
-      </div>
-      <div class="field"><label>Pfad im Ziel (optional)</label>
-        <div style="display:flex;gap:8px">
-          <input type="text" data-mf="target_path" value="${esc(d.target_path)}" placeholder="z. B. backups/restic" style="flex:1">
-          <button class="btn ghost sm" type="button" data-pick-job-target>Wählen</button>
-        </div>
-      </div>
       <div class="field"><label>restic-Passwort</label><input type="password" data-mf="password" value="" placeholder="${d.password_file ? "leer lassen = unverändert" : "Verschlüsselungspasswort"}"></div>
       <div class="field"><label>Passwort bestätigen</label><input type="password" data-mf="password_confirm" value="" placeholder="wiederholen"></div>
     </div>
-    <p class="hint" style="margin:-6px 0 12px">Das Ziel ist das rclone-Remote (z. B. <span class="mono">pcloud:</span>). Der Pfad darin gehört zum Auftrag, damit mehrere Jobs dasselbe Ziel nutzen können.</p>
     ${d.password_file ? `<p class="hint" style="margin:-6px 0 12px">Aktuelle Passwortdatei: <span class="mono">${esc(d.password_file)}</span></p>` : ""}
-    <div class="field"><label>Zeitplan</label>${scheduleHtml(d)}</div>
+    ${scheduleHtml(d)}
     ${retentionHtml(d)}
-    <label class="check"><input type="checkbox" data-mf="enabled" ${d.enabled ? "checked" : ""}><span>Aktiviert – die automatische Zeitplanung führt diesen Auftrag aus</span></label>
+    ${jobExcludeFieldHtml(d)}
+    ${jobEnabledCheckHtml(d)}
     <details style="margin-top:4px">
       <summary style="cursor:pointer;color:var(--muted);font-size:12.5px;padding:6px 0">Erweiterte Einstellungen</summary>
       <div class="fgrid" style="margin-top:10px">
         <div class="field"><label>Kennzeichnung (Tags)</label><input type="text" data-mf="tags" value="${esc((d.tags || []).join(", "))}" placeholder="scheduled, nightly"></div>
         <div class="field"><label>Vorhandene restic-Passwortdatei (optional)</label><input type="text" data-mf="password_file" value="${esc(d.password_file)}" placeholder="/home/…/.config/restic/repo.pass"></div>
       </div>
-      <div class="field"><label>Ausschlussmuster (eine Regel pro Zeile)</label><textarea data-mf="exclude">${esc((d.exclude || []).join("\n"))}</textarea></div>
       <label class="check"><input type="checkbox" data-mf="exclude_caches" ${d.exclude_caches ? "checked" : ""}><span>Cache-Verzeichnisse überspringen</span></label>
       <label class="check"><input type="checkbox" data-mf="one_file_system" ${d.one_file_system ? "checked" : ""}><span>nicht über Dateisystemgrenzen sichern</span></label>
     </details>
@@ -1239,7 +1335,49 @@ function jobFormHtml(d) {
       <button class="btn ghost" data-job-act="prune">Aufräumen</button>
       <button class="btn ghost" data-job-act="init">Repo anlegen</button>` : ""}
     <div class="grow"></div>
-    <button class="btn" id="save-job">${d.id ? "Auftrag speichern" : "Auftrag erstellen"}</button>
+    <button class="btn" id="save-job">${d.id ? "Backup speichern" : "Backup erstellen"}</button>
+  </div>`;
+}
+
+function syncJobFormHtml(d) {
+  return `
+  <div class="modal-body">
+    <p class="subtitle">Ein Sync-Job gleicht einen Ordner mit rclone ab. Er ist unabhängig vom verschlüsselten Backup und nutzt dasselbe Ziel wie ein Backup.</p>
+    ${jobHeadFieldsHtml(d)}
+    <div class="field"><label>Quelle</label>${syncSourceHtml(d)}</div>
+    ${jobTargetFieldsHtml(d)}
+    <div class="fgrid">
+      <div class="field"><label>Modus</label><select data-mf="mode">
+        <option value="sync" ${d.mode !== "copy" ? "selected" : ""}>synchronisieren</option>
+        <option value="copy" ${d.mode === "copy" ? "selected" : ""}>kopieren (nichts löschen)</option>
+      </select></div>
+      <div class="field"><label>Gelöschtes nach</label><input type="text" data-mf="backup_dir" value="${esc(d.backup_dir)}" placeholder=".deleted/{timestamp}"></div>
+      <div class="field"><label>Start nach</label><input type="text" data-mf="startup" value="${esc(d.startup)}" placeholder="2min"></div>
+      <div class="field"><label>Transfers</label><input type="number" data-mf="transfers" value="${d.transfers ?? ""}"></div>
+      <div class="field"><label>Checkers</label><input type="number" data-mf="checkers" value="${d.checkers ?? ""}"></div>
+    </div>
+    ${scheduleHtml(d)}
+    <label class="check"><input type="checkbox" data-mf="watch" ${d.watch ? "checked" : ""}><span>Änderungen per inotify sofort abgleichen</span></label>
+    <div class="fgrid">
+      <div class="field"><label>Wächter-Debounce</label><input type="text" data-mf="watch_debounce" value="${esc(d.watch_debounce || "5s")}"></div>
+      <div class="field"><label>Wächter-Fallback</label><select data-mf="watch_fallback">
+        <option value="cron" ${d.watch_fallback !== "interval" && d.watch_fallback !== "none" ? "selected" : ""}>cron (Zeitplan bleibt)</option>
+        <option value="interval" ${d.watch_fallback === "interval" ? "selected" : ""}>eigener Intervall-Lauf</option>
+        <option value="none" ${d.watch_fallback === "none" ? "selected" : ""}>nur melden, kein Fallback</option>
+      </select></div>
+    </div>
+    ${jobExcludeFieldHtml(d)}
+    ${jobEnabledCheckHtml(d)}
+    <details style="margin-top:4px">
+      <summary style="cursor:pointer;color:var(--muted);font-size:12.5px;padding:6px 0">Erweiterte Einstellungen</summary>
+      <div class="field" style="margin-top:10px"><label>Zusätzliche rclone-Flags (eine pro Zeile)</label><textarea data-mf="extra_flags">${esc((d.extra_flags || []).join("\n"))}</textarea></div>
+    </details>
+    <div class="result" id="modal-result"></div>
+  </div>
+  <div class="modal-foot">
+    <button class="btn ghost" data-close>Abbrechen</button>
+    <div class="grow"></div>
+    <button class="btn" id="save-job">${d.id ? "Sync speichern" : "Sync erstellen"}</button>
   </div>`;
 }
 
@@ -1252,8 +1390,12 @@ function renderModal() {
     inner = `<div class="modal-head"><h3>${modal.mode === "edit" ? "Ziel bearbeiten" : "Neues Ziel erstellen"}</h3><button class="icon-btn" data-close>✕</button></div>
       ${targetFormHtml(modal.data)}`;
   } else if (modal.kind === "job") {
-    inner = `<div class="modal-head"><h3>${modal.data.id ? "Sicherungsauftrag bearbeiten" : "Neuer Sicherungsauftrag"}</h3><button class="icon-btn" data-close>✕</button></div>
-      ${jobFormHtml(modal.data)}`;
+    const sync = modal.jobType === "sync";
+    const title = sync
+      ? (modal.data.id ? "Sync bearbeiten" : "Neuer Sync")
+      : (modal.data.id ? "Backup bearbeiten" : "Neues Backup");
+    inner = `<div class="modal-head"><h3>${title}</h3><button class="icon-btn" data-close>✕</button></div>
+      ${sync ? syncJobFormHtml(modal.data) : jobFormHtml(modal.data)}`;
   } else if (modal.kind === "pathpick") {
     const d = modal.data;
     const t = targetById(d.target_id);
@@ -1420,7 +1562,44 @@ async function saveJobModal() {
       unit: "", timer: "", targets: [d.target_id], target_path: d.target_path || ""
     };
     cfg = await inv("job_save", { job: payload, password: d.password || null, passwordConfirm: d.password_confirm || null });
-    toast(d.id ? "Auftrag gespeichert" : "Auftrag erstellt");
+    toast(d.id ? "Backup gespeichert" : "Backup erstellt");
+    closeModal();
+    render();
+  } catch (e) { modalFail(e); }
+  finally { const b = $("save-job"); if (b) b.disabled = false; }
+}
+
+async function saveSyncModal() {
+  const d = modal.data;
+  if (!d.name.trim()) return modalFail("Bitte einen Namen eingeben");
+  if (!d.source.trim()) return modalFail("Bitte eine Quelle angeben");
+  if (!d.target_id) return modalFail("Bitte ein Ziel auswählen");
+  const cron = cronFrom(d.schedule_kind, d.schedule_n, d.schedule_time, d.schedule_raw);
+  if (d.schedule_kind === "cron" && !cron) return modalFail("Bitte einen gültigen Cron-Ausdruck mit 5 Feldern eingeben");
+  const btn = $("save-job"); if (btn) { btn.disabled = true; btn.textContent = "speichere …"; }
+  try {
+    const id = d.id || nextSyncId(d.name);
+    const existing = (cfg.sync || []).find(j => j.id === id) || {};
+    const job = {
+      ...existing,
+      id, name: d.name.trim(), enabled: !!d.enabled,
+      source: d.source.trim(), target_id: d.target_id, target_path: d.target_path || "",
+      mode: d.mode === "copy" ? "copy" : "sync",
+      watch: !!d.watch, watch_debounce: d.watch_debounce || "5s",
+      watch_fallback: d.watch_fallback || "cron",
+      schedule: cron ? systemdDuration(cron) : "24h", schedule_cron: cron,
+      startup: d.startup || "2min", timeout: d.timeout || "24h",
+      backup_dir: d.backup_dir || "", exclude: d.exclude || [],
+      extra_flags: d.extra_flags || [],
+      transfers: d.transfers === "" || d.transfers == null ? null : Number(d.transfers),
+      checkers: d.checkers === "" || d.checkers == null ? null : Number(d.checkers)
+    };
+    const next = JSON.parse(JSON.stringify(cfg));
+    next.sync = next.sync || [];
+    const idx = next.sync.findIndex(j => j.id === id);
+    if (idx >= 0) next.sync[idx] = job; else next.sync.push(job);
+    cfg = await inv("config_save", { cfg: next });
+    toast(d.id ? "Sync gespeichert" : "Sync erstellt");
     closeModal();
     render();
   } catch (e) { modalFail(e); }
@@ -1461,6 +1640,7 @@ function wireModal() {
       if (el.type === "checkbox") modal.data[f] = el.checked;
       else if (el.type === "number") modal.data[f] = el.value === "" ? "" : Number(el.value);
       else if (f === "exclude") modal.data[f] = el.value.split("\n").map(x => x.trim()).filter(Boolean);
+      else if (f === "extra_flags") modal.data[f] = el.value.split("\n").map(x => x.trim()).filter(Boolean);
       else if (f === "tags") modal.data[f] = el.value.split(",").map(x => x.trim()).filter(Boolean);
       else modal.data[f] = el.value;
     };
@@ -1567,20 +1747,29 @@ function wireModal() {
     try { const d = await inv("pick_folder"); if (d) { modal.data.path = d; renderModal(); } }
     catch (e) { modalFail(e); }
   };
+  const pickSyncSource = root.querySelector("[data-pick-sync-source]");
+  if (pickSyncSource) pickSyncSource.onclick = async () => {
+    try {
+      const dir = await inv("pick_folder");
+      if (dir) { modal.data.source = dir; renderModal(); }
+    } catch (e) { modalFail(e); }
+  };
   const pickJobTarget = root.querySelector("[data-pick-job-target]");
   if (pickJobTarget) pickJobTarget.onclick = () => {
     const current = modal;
     if (!current || current.kind !== "job") return;
     if (!current.data.target_id) return modalFail("Bitte ein Ziel auswählen");
+    const kind = current.jobType === "sync" ? "sync" : "restic";
     openTargetPathPicker(
       current.data.target_id,
       current.data.target_path,
       (p) => { current.data.target_path = p; },
       current,
-      { kind: "restic", id: current.data.id }
+      { kind, id: current.data.id }
     );
   };
   root.querySelectorAll("[data-job-act]").forEach(b => b.onclick = async () => {
+    if (modal.jobType !== "restic") return;
     const slot = $("modal-result");
     if (slot) slot.innerHTML = '<span class="live">läuft …</span>';
     const map = { check: "check_repo", prune: "prune_repo", init: "init_repo" };
@@ -1601,7 +1790,8 @@ function wireModal() {
       render();
     } catch (e) { dt.disabled = false; modalFail(e); }
   };
-  const sj = $("save-job"); if (sj) sj.onclick = saveJobModal;
+  const sj = $("save-job");
+  if (sj) sj.onclick = modal.jobType === "sync" ? saveSyncModal : saveJobModal;
   const imp = $("do-import"); if (imp) imp.onclick = async () => {
     const slot = $("modal-result");
     if (slot) slot.innerHTML = '<span class="live">migriere …</span>';
@@ -1620,99 +1810,6 @@ function wireModal() {
       }
     } catch (e) { if (slot) slot.innerHTML = `<div class="badtext">${esc(String(e))}</div>`; }
   };
-}
-
-/* ================= Sync ================= */
-let openSync = null;
-
-function syncHeadHtml(job, idx) {
-  const open = openSync === idx;
-  const live = stSync(job.id);
-  const running = !!live.active;
-  const dot = !job.enabled ? "off" : running ? "" : live.failed ? "bad" : "";
-  return `
-  <div class="jobhead ${open ? "open" : ""}" data-open-sync="${idx}" data-sync-head="${idx}">
-    <div class="dot ${dot}"></div>
-    <div class="grow">
-      <div class="name">${esc(job.name || job.id)}</div>
-      <div class="desc">${esc(job.source)} → ${esc(job.target_id ? targetName(job.target_id) : job.target)} · ${job.mode === "copy" ? "kopieren" : "abgleichen"} · ${esc(jobScheduleLabel(job))}${job.watch ? ` · ${live.watch?.active ? "Wächter aktiv" : "inotify"}` : ""}${running ? " · läuft gerade" : ""}</div>
-    </div>
-    <span class="chev">▸</span>
-  </div>`;
-}
-
-function syncActionsHtml(job, idx) {
-  const running = !!stSync(job.id).active;
-  return `${running
-    ? `<button class="btn danger sm" data-cancel="sync" data-id="${esc(job.id)}">Lauf abbrechen</button>`
-    : `<button class="btn sm" data-run="sync" data-id="${esc(job.id)}">Jetzt abgleichen</button>`}
-    <button class="btn danger sm" data-del-sync="${idx}" style="margin-left:auto">Job löschen</button>`;
-}
-
-function syncJob(job, idx) {
-  const open = openSync === idx;
-  return `
-  ${syncHeadHtml(job, idx)}
-  ${open ? `<div class="jobbody">
-    <div class="fgrid">
-      <div class="field"><label>Name</label><input type="text" data-f="name" value="${esc(job.name)}"></div>
-      <div class="field"><label>Kennung</label><input type="text" data-f="id" value="${esc(job.id)}"></div>
-      <div class="field"><label>Quelle</label>
-        <div style="display:flex;gap:8px">
-          <input type="text" data-f="source" value="${esc(job.source)}">
-          <button class="btn ghost sm" data-pick-source="${idx}">Wählen</button>
-        </div>
-      </div>
-      <div class="field"><label>Ziel</label>
-        ${targets().filter(t => t.enabled !== false).length ? `<select data-f="target_id">${targets().filter(t => t.enabled !== false).map(t => `<option value="${esc(t.id)}" ${(job.target_id || "") === t.id ? "selected" : ""}>${esc(t.name || t.id)} – ${esc(targetAddr(t))}</option>`).join("")}</select>` : '<div class="notice">Noch kein Ziel vorhanden – bitte zuerst „Ziel“ anlegen.</div>'}
-        ${job.target ? `<div class="hint mono" style="margin-top:4px">${esc(job.target)}</div>` : ""}
-      </div>
-      <div class="field"><label>Pfad im Ziel</label>
-        <div style="display:flex;gap:8px">
-          <input type="text" data-f="target_path" value="${esc(job.target_path || "")}" placeholder="z. B. media" style="flex:1">
-          <button class="btn ghost sm" type="button" data-pick-sync-target="${idx}">Wählen</button>
-        </div>
-      </div>
-      <div class="field"><label>Modus</label><select data-f="mode">
-        <option value="sync" ${job.mode === "sync" ? "selected" : ""}>synchronisieren</option>
-        <option value="copy" ${job.mode === "copy" ? "selected" : ""}>kopieren (nichts löschen)</option>
-      </select></div>
-      <div class="field"><label>Gelöschtes nach</label><input type="text" data-f="backup_dir" value="${esc(job.backup_dir)}"></div>
-      <div class="field"><label>Zeitplan</label><input type="text" data-f="schedule" value="${esc(job.schedule)}"></div>
-      <div class="field"><label>Start nach</label><input type="text" data-f="startup" value="${esc(job.startup)}"></div>
-      <div class="field"><label>Timeout</label><input type="text" data-f="timeout" value="${esc(job.timeout)}"></div>
-      <div class="field"><label>Transfers</label><input type="number" data-f="transfers" value="${job.transfers ?? ""}"></div>
-      <div class="field"><label>Checkers</label><input type="number" data-f="checkers" value="${job.checkers ?? ""}"></div>
-      <div class="field"><label>Wächter-Debounce</label><input type="text" data-f="watch_debounce" value="${esc(job.watch_debounce || "5s")}"></div>
-      <div class="field"><label>Wächter-Fallback</label><select data-f="watch_fallback">
-        <option value="cron" ${job.watch_fallback !== "interval" && job.watch_fallback !== "none" ? "selected" : ""}>cron (Zeitplan bleibt)</option>
-        <option value="interval" ${job.watch_fallback === "interval" ? "selected" : ""}>eigener Intervall-Lauf</option>
-        <option value="none" ${job.watch_fallback === "none" ? "selected" : ""}>nur melden, kein Fallback</option>
-      </select></div>
-      <div class="field"><label>Ausschlüsse (pro Zeile)</label><textarea data-f="exclude">${esc((job.exclude || []).join("\n"))}</textarea></div>
-    </div>
-    <label class="check"><input type="checkbox" data-f="enabled" ${job.enabled ? "checked" : ""}><span>aktiv</span></label>
-    <label class="check"><input type="checkbox" data-f="watch" ${job.watch ? "checked" : ""}><span>Änderungen per inotify sofort abgleichen</span></label>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px" data-sync-actions="${idx}">
-      ${syncActionsHtml(job, idx)}
-    </div>
-  </div>` : ""}`;
-}
-
-function pageSync() {
-  const jobs = cfg?.sync || [];
-  return `
-    <div class="hero" style="display:flex;align-items:flex-end;gap:20px">
-      <div style="flex:1">
-        <h2>Sync</h2>
-        <p>Ordner mit rclone abgleichen – getrennt vom verschlüsselten Backup.</p>
-      </div>
-      <button class="btn ghost" id="new-target">Ziel</button>
-      <button class="btn" id="new-sync">Neuer Job</button>
-      <button class="btn" id="save">Speichern</button>
-    </div>
-    <div>${jobs.map(syncJob).join("") || '<div class="empty">Keine Sync-Jobs</div>'}</div>
-  `;
 }
 
 /* ================= Wiederherstellen ================= */
@@ -1953,8 +2050,8 @@ function render() {
   rail();
   const v = $("view");
   if (page === "overview") v.innerHTML = pageOverview();
-  else if (page === "backup") v.innerHTML = pageBackup();
-  else if (page === "sync") v.innerHTML = pageSync();
+  else if (page === "jobs") v.innerHTML = pageJobs();
+  else if (page === "targets") v.innerHTML = pageTargets();
   else if (page === "restore") v.innerHTML = pageRestore();
   else if (page === "history") v.innerHTML = pageHistory();
   else v.innerHTML = pageSettings();
@@ -1971,74 +2068,13 @@ function refreshStatusView() {
     if (v) { v.innerHTML = pageOverview(); wire(); }
     return;
   }
-  if (page === "backup") {
-    const list = $("backup-jobs");
+  if (page === "jobs") {
+    const list = $("jobs-list");
     if (!list) return;
-    const jobs = cfg?.restic || [];
-    list.innerHTML = jobs.map(jobRow).join("") || '<div class="empty">Noch keine Sicherungsaufträge</div>';
-    wire();
-    return;
-  }
-  if (page === "sync") {
-    const jobs = cfg?.sync || [];
-    document.querySelectorAll("[data-sync-head]").forEach(head => {
-      const idx = Number(head.dataset.syncHead);
-      const job = jobs[idx];
-      if (!job) return;
-      const tpl = document.createElement("div");
-      tpl.innerHTML = syncHeadHtml(job, idx);
-      const next = tpl.firstElementChild;
-      if (next) head.replaceWith(next);
-    });
-    document.querySelectorAll("[data-sync-actions]").forEach(slot => {
-      const idx = Number(slot.dataset.syncActions);
-      const job = jobs[idx];
-      if (!job) return;
-      slot.innerHTML = syncActionsHtml(job, idx);
-    });
+    list.innerHTML = jobsListHtml();
     wire();
   }
-  // Wiederherstellen, Verlauf und Einstellungen hängen nicht am Live-Status.
-}
-
-function readForm(container, base) {
-  const out = JSON.parse(JSON.stringify(base || {}));
-  container.querySelectorAll("[data-f]").forEach(el => {
-    const f = el.dataset.f;
-    if (el.type === "checkbox") out[f] = el.checked;
-    else if (el.type === "number") out[f] = el.value === "" ? null : Number(el.value);
-    else if (f === "exclude") out[f] = el.value.split("\n").map(x => x.trim()).filter(Boolean);
-    else if (f === "tags") out[f] = el.value.split(",").map(x => x.trim()).filter(Boolean);
-    else out[f] = el.value;
-  });
-  return out;
-}
-
-function collectRestic() {
-  const list = [...cfg.restic];
-  document.querySelectorAll(".jobbody").forEach(() => {});
-  document.querySelectorAll("[data-f]").forEach(() => {});
-  // only currently open job has inputs; merge them back
-  document.querySelectorAll(".jobbody").forEach(body => {
-    const head = body.previousElementSibling;
-    if (!head || head.dataset.open == null) return;
-    const idx = Number(head.dataset.open);
-    if (Number.isNaN(idx) || !list[idx]) return;
-    list[idx] = readForm(body, list[idx]);
-  });
-  cfg.restic = list;
-}
-
-function collectSync() {
-  const list = [...cfg.sync];
-  document.querySelectorAll(".jobbody").forEach(body => {
-    const head = body.previousElementSibling;
-    if (!head || head.dataset.openSync == null) return;
-    const idx = Number(head.dataset.openSync);
-    if (Number.isNaN(idx) || !list[idx]) return;
-    list[idx] = readForm(body, list[idx]);
-  });
-  cfg.sync = list;
+  // Ziele, Wiederherstellen, Verlauf und Einstellungen hängen nicht am Live-Status.
 }
 
 function readSettings() {
@@ -2054,8 +2090,6 @@ function readSettings() {
 
 async function saveCfg(msg) {
   try {
-    if (page === "backup") collectRestic();
-    if (page === "sync") collectSync();
     if (page === "settings") readSettings();
     cfg = await inv("config_save", { cfg });
     await loadCfg();
@@ -2106,7 +2140,8 @@ function wire() {
   });
 
   const save = $("save"); if (save) save.onclick = () => saveCfg();
-  const nr = $("new-restic"); if (nr) nr.onclick = () => openJob();
+  const nb = $("new-backup"); if (nb) nb.onclick = () => openJob();
+  const ns = $("new-sync"); if (ns) ns.onclick = () => openSyncJob();
   const nv = $("new-target"); if (nv) nv.onclick = () => openTarget();
   const imp = $("import-system"); if (imp) imp.onclick = async () => {
     try {
@@ -2119,9 +2154,22 @@ function wire() {
   document.querySelectorAll("[data-edit-job]").forEach(b => b.onclick = () => openJob(b.dataset.editJob));
   document.querySelectorAll("[data-copy-job]").forEach(b => b.onclick = () => openJob(b.dataset.copyJob, true));
   document.querySelectorAll("[data-del-job]").forEach(b => b.onclick = async () => {
-    if (!confirm("Diesen Sicherungsauftrag löschen? Die Snapshots im Ziel bleiben erhalten.")) return;
-    try { cfg = await inv("job_remove", { id: b.dataset.delJob }); toast("Auftrag gelöscht"); render(); }
+    if (!confirm("Diesen Backup-Job löschen? Die Snapshots im Ziel bleiben erhalten.")) return;
+    try { cfg = await inv("job_remove", { id: b.dataset.delJob }); toast("Backup gelöscht"); render(); }
     catch (e) { toast(String(e), true); }
+  });
+  document.querySelectorAll("[data-edit-sync]").forEach(b => b.onclick = () => openSyncJob(b.dataset.editSync));
+  document.querySelectorAll("[data-copy-sync]").forEach(b => b.onclick = () => openSyncJob(b.dataset.copySync, true));
+  document.querySelectorAll("[data-del-sync]").forEach(b => b.onclick = async () => {
+    const id = b.dataset.delSync;
+    if (!confirm("Diesen Sync-Job löschen? Die Dateien im Ziel bleiben erhalten.")) return;
+    try {
+      const next = JSON.parse(JSON.stringify(cfg));
+      next.sync = (next.sync || []).filter(j => j.id !== id);
+      cfg = await inv("config_save", { cfg: next });
+      toast("Sync gelöscht");
+      render();
+    } catch (e) { toast(String(e), true); }
   });
   document.querySelectorAll("[data-edit-target]").forEach(b => b.onclick = () => openTarget(b.dataset.editTarget));
   document.querySelectorAll("[data-del-target]").forEach(b => b.onclick = async () => {
@@ -2135,49 +2183,14 @@ function wire() {
     }
     catch (e) { toast(String(e), true); }
   });
-  const ns = $("new-sync"); if (ns) ns.onclick = () => {
-    if (page === "sync") collectSync();
-    cfg.sync.push({ id: "sync" + (cfg.sync.length + 1), name: "Neuer Sync", enabled: true,
-      source: "", target_id: targets()[0]?.id || "", target_path: "", target: "", mode: "sync", watch: true, watch_debounce: "5s", watch_fallback: "cron", schedule: "6h", schedule_cron: "0 */6 * * *", startup: "2min", timeout: "24h",
-      backup_dir: ".deleted/{timestamp}", exclude: [".deleted/**"], extra_flags: [], transfers: 4,
-      checkers: 8, unit: "", timer: "" });
-    openSync = cfg.sync.length - 1; render();
-  };
 
-  document.querySelectorAll("[data-open-sync]").forEach(h => h.onclick = () => {
-    const idx = Number(h.dataset.openSync);
-    collectSync();
-    openSync = openSync === idx ? null : idx;
+  document.querySelectorAll("[data-job-filter]").forEach(b => b.onclick = () => {
+    jobFilter = b.dataset.jobFilter;
     render();
   });
-  document.querySelectorAll("[data-del-sync]").forEach(b => b.onclick = () => {
-    collectSync(); cfg.sync.splice(Number(b.dataset.delSync), 1); openSync = null; render();
-  });
-
-  document.querySelectorAll("[data-pick-source]").forEach(b => b.onclick = async () => {
-    const idx = Number(b.dataset.pickSource);
-    try {
-      const dir = await inv("pick_folder");
-      if (!dir) return;
-      collectSync();
-      cfg.sync[idx].source = dir;
-      cfg = await inv("config_save", { cfg });
-      await loadCfg(); openSync = idx; toast("Quelle gesetzt"); render();
-    } catch (e) { toast(String(e), true); }
-  });
-
-  document.querySelectorAll("[data-pick-sync-target]").forEach(b => b.onclick = () => {
-    const idx = Number(b.dataset.pickSyncTarget);
-    collectSync();
-    const job = cfg.sync[idx];
-    if (!job) return;
-    if (!job.target_id) return toast("Bitte zuerst ein Ziel auswählen", true);
-    openTargetPathPicker(job.target_id, job.target_path, (p) => {
-      const cur = cfg.sync[idx];
-      if (cur) cur.target_path = p;
-      openSync = idx;
-      render();
-    }, null, { kind: "sync", id: job.id });
+  document.querySelectorAll("[data-job-link]").forEach(el => el.onclick = () => {
+    jobFilter = el.dataset.jobLink === "restic" ? "backup" : "sync";
+    goto("jobs");
   });
 
   document.querySelectorAll("[data-filter]").forEach(b => b.onclick = () => { filter = b.dataset.filter; render(); });
@@ -2380,9 +2393,7 @@ function pageIsBeingEdited() {
 }
 
 function collectCurrentPage() {
-  if (page === "backup") collectRestic();
-  else if (page === "sync") collectSync();
-  else if (page === "settings") readSettings();
+  if (page === "settings") readSettings();
 }
 
 async function reloadConfigFromDisk() {
