@@ -186,6 +186,15 @@
   .check input { accent-color: var(--teal); width: 14px; height: 14px; }
   .hint { font-size: 12px; color: var(--dim); margin: 12px 0 0; line-height: 1.6; }
   .hint code, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; color: var(--muted); }
+  .tip {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 15px; height: 15px; border-radius: 50%; flex: 0 0 15px;
+    border: 1px solid #2e3b46; color: var(--dim);
+    font-size: 9px; font-weight: 700; line-height: 1; cursor: help;
+    vertical-align: middle; margin-left: 6px;
+  }
+  .tip:hover { color: var(--text); border-color: var(--teal); }
+  .check.topcheck { margin: 0 0 16px; }
   .section-title {
     font-size: 11px; letter-spacing: .12em; text-transform: uppercase;
     color: var(--dim); font-weight: 600; margin: 0 0 14px;
@@ -298,6 +307,7 @@
   .jobrow .title { font-size: 14px; font-weight: 600; }
   .jobrow .sub { font-size: 12px; color: var(--dim); margin-top: 3px; line-height: 1.5; }
   .jobrow .sub b { color: var(--muted); font-weight: 550; }
+  .jobrow .prog { font-size: 11.5px; color: var(--teal-light); margin-top: 4px; font-variant-numeric: tabular-nums; }
   .jobrow .when { font-size: 12px; color: var(--dim); text-align: right; white-space: nowrap; }
   .jobrow .when .lbl { display: block; font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: #52606c; }
   .jobrow .acts { display: flex; gap: 5px; justify-content: flex-end; flex-wrap: wrap; }
@@ -392,6 +402,7 @@
 <script>
 const inv = (cmd, args) => window.__TAURI__.core.invoke(cmd, args || {});
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const tip = (text) => `<span class="tip" title="${esc(text)}">i</span>`;
 const $ = (id) => document.getElementById(id);
 
 let page = "overview";
@@ -595,12 +606,13 @@ function rail() {
   const today = new Date().toLocaleDateString("de-DE");
   const items = (s.history || []).map(h => {
     const bad = h.status === "failed";
+    const running = h.status === "running";
     const day = (h.when || "").split(" ")[0] || "";
     const clock = day === today ? (h.when.split(" ")[1] || "") : day.replace(/\.\d{4}$/, "");
     return `<div class="titem" data-jump="${bad ? "overview" : "history"}">
       <div class="clock">${esc(clock)}</div>
       <div class="dot ${bad ? "bad" : ""}"></div>
-      <div><div class="tl">${bad ? "Problem" : "OK"}</div>
+      <div><div class="tl">${bad ? "Problem" : running ? "läuft" : "OK"}</div>
       <div class="tn">${esc(h.name)}</div></div>
     </div>`;
   }).join("");
@@ -643,6 +655,11 @@ function jobLastRun(kind, job) {
   const live = jobLive(kind, job);
   return live.active ? "läuft" : (live.last || "–");
 }
+function jobProgressHtml(kind, job) {
+  const live = jobLive(kind, job);
+  if (!live.active) return "";
+  return `<div class="prog">${esc(live.progress || "läuft …")}</div>`;
+}
 function jobDot(kind, job) {
   const live = jobLive(kind, job);
   return !job.enabled ? "off" : live.active ? "" : live.failed ? "bad" : "";
@@ -680,6 +697,7 @@ function overviewRows() {
       <div class="main">
         <div class="title">${esc(job.name || job.id)} <span class="badge">${jobTypeLabel(kind)}</span></div>
         <div class="sub">${jobSubText(kind, job)}</div>
+        ${jobProgressHtml(kind, job)}
       </div>
       <div class="when">${esc(jobLastRun(kind, job))}</div>
       <div class="act"></div>
@@ -741,6 +759,7 @@ function jobRow(kind, job) {
     <div>
       <div class="title">${esc(job.name || job.id)} <span class="badge">${jobTypeLabel(kind)}</span></div>
       <div class="sub"><b>${esc(sources)}</b> → ${esc(target)} · ${esc(jobScheduleLabel(job))}${kind === "sync" && job.mode === "copy" ? " · kopieren" : ""}${running ? " · läuft gerade" : ""}${live.error ? " · " + esc(live.error) : ""}</div>
+      ${jobProgressHtml(kind, job)}
     </div>
     <div class="when"><span class="lbl">Letzter Lauf</span>${esc(running ? "läuft" : (live.last || "–"))}</div>
     <div class="acts">
@@ -771,10 +790,8 @@ function pageJobs() {
   return `
     <div class="hero pagehead">
       <div class="grow">
-        <h2>Jobs</h2>
-        <p>Backups und Syncs an einem Ort – mit demselben Aufbau, derselben Liste und denselben Aktionen.</p>
+        <h2>Jobs ${tip("Backups und Syncs an einem Ort – mit demselben Aufbau, derselben Liste und denselben Aktionen.")}</h2>
       </div>
-      <button class="btn ghost" id="import-system">Migration</button>
       <button class="btn ghost" id="new-backup">Neues Backup</button>
       <button class="btn" id="new-sync">Neuer Sync</button>
     </div>
@@ -789,6 +806,11 @@ function targetCard(v) {
   const used = [];
   if (backupJobs) used.push(`${backupJobs} Backup`);
   if (syncJobs) used.push(`${syncJobs} Sync`);
+  const addr = String(targetAddr(v) || "").trim();
+  const bare = addr.replace(/:$/, "").toLowerCase();
+  const name = String(v.name || v.id || "").trim().toLowerCase();
+  const remote = String(v.rclone_remote || "").trim().toLowerCase();
+  const redundant = bare && (bare === name || bare === String(v.id || "").toLowerCase() || bare === remote);
   return `<div class="vaultcard">
     <div class="vhead">
       <div class="grow">
@@ -799,7 +821,7 @@ function targetCard(v) {
         </div>
       </div>
     </div>
-    <div class="vloc">${esc(targetAddr(v))}</div>
+    ${redundant || !addr ? "" : `<div class="vloc">${esc(addr)}</div>`}
     ${v.description ? `<div class="vmeta">${esc(v.description)}</div>` : ""}
     <div class="vacts">
       <button class="btn ghost sm" data-edit-target="${esc(v.id)}">Bearbeiten</button>
@@ -814,13 +836,11 @@ function pageTargets() {
   return `
     <div class="hero pagehead">
       <div class="grow">
-        <h2>Ziele</h2>
-        <p>Gemeinsame Speicherorte für Backup und Sync. Hier werden Verbindungen und rclone-Zugangsdaten verwaltet.</p>
+        <h2>Ziele ${tip("Gemeinsame Speicherorte für Backup und Sync. Hier werden Verbindungen und rclone-Zugangsdaten verwaltet. Ziele enthalten nur den Speicherort und ggf. rclone-Zugangsdaten; das restic-Passwort gehört zum jeweiligen Backup-Job.")}</h2>
       </div>
       <button class="btn" id="new-target">Neues Ziel</button>
     </div>
     <div class="vaultgrid">${vs.map(targetCard).join("") || '<div class="empty">Noch keine Ziele – legen Sie zuerst ein Ziel an.</div>'}</div>
-    <p class="hint">Ziele enthalten nur den Speicherort und ggf. rclone-Zugangsdaten. Das restic-Passwort gehört zum jeweiligen Backup-Job. Die Konfiguration bleibt lesbar und per CLI nutzbar.</p>
   `;
 }
 
@@ -1110,10 +1130,9 @@ function secretField(label, field, value, placeholder) {
 
 function storageFields(d) {
   if (d.storage === "local") {
-    return `<div class="field"><label>Ordner</label>
+    return `<div class="field"><label>Ordner ${tip("Lokaler Ordner, eingebundene Freigabe oder USB-Laufwerk. Wird als rclone-Alias gespeichert.")}</label>
       <div style="display:flex;gap:8px"><input type="text" data-mf="path" value="${esc(d.path)}" placeholder="/mnt/backup/restic">
-      <button class="btn ghost sm" type="button" data-pick-target-path>Durchsuchen</button></div>
-      <p class="hint" style="margin:5px 0 0">Lokaler Ordner, eingebundene Freigabe oder USB-Laufwerk. Wird als rclone-Alias gespeichert.</p></div>`;
+      <button class="btn ghost sm" type="button" data-pick-target-path>Durchsuchen</button></div></div>`;
   }
   if (d.storage === "s3") {
     return `<div class="fgrid">
@@ -1149,13 +1168,12 @@ function storageFields(d) {
   }
   if (d.storage === "pcloud") {
     return `<div class="fgrid">
-      <div class="field" style="grid-column:1/-1"><label>pCloud-Token</label>
+      <div class="field" style="grid-column:1/-1"><label>pCloud-Token ${tip("Öffnet die pCloud-Anmeldung im Browser und übernimmt den Token. Der aktuelle Token steht im Feld.")}</label>
         <div style="display:flex;gap:8px">
           <input type="password" data-mf="token" value="${esc(d.token)}" placeholder="Token einfügen oder anmelden" style="flex:1">
           <button class="btn ghost sm" type="button" data-reveal="token">Anzeigen</button>
           <button class="btn ghost sm" type="button" data-auth="pcloud">Anmelden</button>
         </div>
-        <p class="hint" style="margin:5px 0 0">Öffnet die pCloud-Anmeldung im Browser und übernimmt den Token. Der aktuelle Token steht im Feld.</p>
       </div>
     </div>`;
   }
@@ -1186,13 +1204,13 @@ function optionsEditorHtml(d) {
 function targetFormHtml(d) {
   const editing = !!d.id;
   const editingRemote = editing && !!d.remote;
+  const targetHelp = `${editingRemote
+    ? "Dieses Ziel ist ein rclone-Remote. Änderungen werden direkt in die rclone-Konfiguration geschrieben."
+    : "Legen Sie ein Ziel an – die Verbindungsdaten werden in der rclone-Konfiguration gespeichert."} Zugangsdaten und Optionen stehen in ~/.config/rclone/rclone.conf. Backsync liest und schreibt sie über rclone. Passwörter/Tokens stehen als Passwortfeld mit Anzeigen-Schaltfläche bereit und werden beim Speichern wieder verdeckt abgelegt; Ziele speichern kein restic-Passwort.`;
   return `
   <div class="modal-body">
-    <p class="subtitle">${editingRemote
-      ? "Dieses Ziel ist ein rclone-Remote. Änderungen werden direkt in die rclone-Konfiguration geschrieben."
-      : "Legen Sie ein Ziel an – die Verbindungsdaten werden in der rclone-Konfiguration gespeichert."}</p>
     <div class="fgrid">
-      <div class="field"><label>Zielname</label><input type="text" data-mf="name" value="${esc(d.name)}" placeholder="z. B. pCloud" ${editingRemote ? "readonly" : ""}></div>
+      <div class="field"><label>Zielname ${tip(targetHelp)}</label><input type="text" data-mf="name" value="${esc(d.name)}" placeholder="z. B. pCloud" ${editingRemote ? "readonly" : ""}></div>
       ${editingRemote
         ? `<div class="field"><label>rclone-Remote</label><input type="text" value="${esc(d.remote)}:" readonly></div>
            <div class="field"><label>rclone-Typ</label><input type="text" value="${esc(d.rclone_type || d.storage)}" readonly></div>`
@@ -1202,7 +1220,6 @@ function targetFormHtml(d) {
     </div>
     ${storageFields(d)}
     ${d.storage === "local" ? "" : optionsEditorHtml(d)}
-    <div class="notice">Zugangsdaten und Optionen stehen in <span class="mono">~/.config/rclone/rclone.conf</span>. Backsync liest und schreibt sie über rclone. Passwörter/Tokens stehen als Passwortfeld mit Anzeigen-Schaltfläche bereit und werden beim Speichern wieder verdeckt abgelegt; Ziele speichern kein restic-Passwort.</div>
     <div class="result" id="modal-result"></div>
   </div>
   <div class="modal-foot">
@@ -1258,31 +1275,31 @@ function targetSelectHtml(d) {
 }
 
 function jobHeadFieldsHtml(d) {
-  return `<div class="fgrid">
-    <div class="field"><label>Name</label><input type="text" data-mf="name" value="${esc(d.name)}" placeholder="z. B. Dokumente"></div>
-    <div class="field"><label>Timeout</label><input type="text" data-mf="timeout" value="${esc(d.timeout)}" placeholder="12h"></div>
-  </div>`;
+  return `<div class="field"><label>Name</label><input type="text" data-mf="name" value="${esc(d.name)}" placeholder="z. B. Dokumente"></div>`;
+}
+
+function jobEnabledTopHtml(d) {
+  return `<label class="check topcheck"><input type="checkbox" data-mf="enabled" ${d.enabled ? "checked" : ""}><span>Aktiviert</span></label>`;
+}
+
+function jobTimeoutFieldHtml(d) {
+  return `<div class="field"><label>Timeout ${tip("Maximale Laufzeit eines Jobs. Wird sie überschritten, bricht Backsync den Lauf ab (Standard: 12h bei Backup, 24h bei Sync).")}</label><input type="text" data-mf="timeout" value="${esc(d.timeout)}" placeholder="12h"></div>`;
 }
 
 function jobTargetFieldsHtml(d) {
   return `<div class="fgrid">
-    <div class="field"><label>Ziel</label>${targetSelectHtml(d)}</div>
+    <div class="field"><label>Ziel ${tip("Gemeinsamer Speicherort für Backup und Sync (rclone-Remote oder lokaler Ordner). Der Pfad darin gehört zum Job, damit mehrere Jobs dasselbe Ziel nutzen können.")}</label>${targetSelectHtml(d)}</div>
     <div class="field"><label>Pfad im Ziel (optional)</label>
       <div style="display:flex;gap:8px">
         <input type="text" data-mf="target_path" value="${esc(d.target_path || "")}" placeholder="z. B. backups/restic" style="flex:1">
         <button class="btn ghost sm" type="button" data-pick-job-target>Wählen</button>
       </div>
     </div>
-  </div>
-  <p class="hint" style="margin:-6px 0 12px">Das Ziel ist der gemeinsame Speicherort (rclone-Remote oder lokaler Ordner). Der Pfad darin gehört zum Job, damit mehrere Jobs dasselbe Ziel nutzen können.</p>`;
+  </div>`;
 }
 
 function jobExcludeFieldHtml(d) {
   return `<div class="field"><label>Ausschlüsse (eine Regel pro Zeile)</label><textarea data-mf="exclude">${esc((d.exclude || []).join("\n"))}</textarea></div>`;
-}
-
-function jobEnabledCheckHtml(d) {
-  return `<label class="check"><input type="checkbox" data-mf="enabled" ${d.enabled ? "checked" : ""}><span>Aktiviert – die automatische Zeitplanung führt diesen Job aus</span></label>`;
 }
 
 function resticSourcesHtml(d) {
@@ -1303,24 +1320,26 @@ function syncSourceHtml(d) {
 }
 
 function jobFormHtml(d) {
+  const passwordHelp = d.password_file
+    ? `Leer lassen = unverändert. Aktuelle Passwortdatei: ${d.password_file}`
+    : "Verschlüsselungspasswort für das restic-Repository. Es gehört zum Job und wird sicher gespeichert.";
   return `
   <div class="modal-body">
-    <p class="subtitle">Ein Backup-Job sichert eine oder mehrere Quellen in ein Ziel. Das restic-Passwort gehört zum Job und verschlüsselt das Repository im Ziel.</p>
+    ${jobEnabledTopHtml(d)}
     ${jobHeadFieldsHtml(d)}
     <div class="field"><label>Quelldaten</label>${resticSourcesHtml(d)}</div>
     ${jobTargetFieldsHtml(d)}
     <div class="fgrid">
-      <div class="field"><label>restic-Passwort</label><input type="password" data-mf="password" value="" placeholder="${d.password_file ? "leer lassen = unverändert" : "Verschlüsselungspasswort"}"></div>
+      <div class="field"><label>restic-Passwort ${tip(passwordHelp)}</label><input type="password" data-mf="password" value="" placeholder="${d.password_file ? "leer lassen = unverändert" : "Verschlüsselungspasswort"}"></div>
       <div class="field"><label>Passwort bestätigen</label><input type="password" data-mf="password_confirm" value="" placeholder="wiederholen"></div>
     </div>
-    ${d.password_file ? `<p class="hint" style="margin:-6px 0 12px">Aktuelle Passwortdatei: <span class="mono">${esc(d.password_file)}</span></p>` : ""}
     ${scheduleHtml(d)}
     ${retentionHtml(d)}
-    ${jobExcludeFieldHtml(d)}
-    ${jobEnabledCheckHtml(d)}
     <details style="margin-top:4px">
       <summary style="cursor:pointer;color:var(--muted);font-size:12.5px;padding:6px 0">Erweiterte Einstellungen</summary>
-      <div class="fgrid" style="margin-top:10px">
+      <div style="margin-top:10px">${jobTimeoutFieldHtml(d)}</div>
+      ${jobExcludeFieldHtml(d)}
+      <div class="fgrid">
         <div class="field"><label>Kennzeichnung (Tags)</label><input type="text" data-mf="tags" value="${esc((d.tags || []).join(", "))}" placeholder="scheduled, nightly"></div>
         <div class="field"><label>Vorhandene restic-Passwortdatei (optional)</label><input type="text" data-mf="password_file" value="${esc(d.password_file)}" placeholder="/home/…/.config/restic/repo.pass"></div>
       </div>
@@ -1342,35 +1361,35 @@ function jobFormHtml(d) {
 function syncJobFormHtml(d) {
   return `
   <div class="modal-body">
-    <p class="subtitle">Ein Sync-Job gleicht einen Ordner mit rclone ab. Er ist unabhängig vom verschlüsselten Backup und nutzt dasselbe Ziel wie ein Backup.</p>
+    ${jobEnabledTopHtml(d)}
     ${jobHeadFieldsHtml(d)}
     <div class="field"><label>Quelle</label>${syncSourceHtml(d)}</div>
     ${jobTargetFieldsHtml(d)}
-    <div class="fgrid">
-      <div class="field"><label>Modus</label><select data-mf="mode">
-        <option value="sync" ${d.mode !== "copy" ? "selected" : ""}>synchronisieren</option>
-        <option value="copy" ${d.mode === "copy" ? "selected" : ""}>kopieren (nichts löschen)</option>
-      </select></div>
-      <div class="field"><label>Gelöschtes nach</label><input type="text" data-mf="backup_dir" value="${esc(d.backup_dir)}" placeholder=".deleted/{timestamp}"></div>
-      <div class="field"><label>Start nach</label><input type="text" data-mf="startup" value="${esc(d.startup)}" placeholder="2min"></div>
-      <div class="field"><label>Transfers</label><input type="number" data-mf="transfers" value="${d.transfers ?? ""}"></div>
-      <div class="field"><label>Checkers</label><input type="number" data-mf="checkers" value="${d.checkers ?? ""}"></div>
-    </div>
-    ${scheduleHtml(d)}
-    <label class="check"><input type="checkbox" data-mf="watch" ${d.watch ? "checked" : ""}><span>Änderungen per inotify sofort abgleichen</span></label>
-    <div class="fgrid">
-      <div class="field"><label>Wächter-Debounce</label><input type="text" data-mf="watch_debounce" value="${esc(d.watch_debounce || "5s")}"></div>
-      <div class="field"><label>Wächter-Fallback</label><select data-mf="watch_fallback">
-        <option value="cron" ${d.watch_fallback !== "interval" && d.watch_fallback !== "none" ? "selected" : ""}>cron (Zeitplan bleibt)</option>
-        <option value="interval" ${d.watch_fallback === "interval" ? "selected" : ""}>eigener Intervall-Lauf</option>
-        <option value="none" ${d.watch_fallback === "none" ? "selected" : ""}>nur melden, kein Fallback</option>
-      </select></div>
-    </div>
-    ${jobExcludeFieldHtml(d)}
-    ${jobEnabledCheckHtml(d)}
+    <div class="field"><label>Modus</label><select data-mf="mode">
+      <option value="sync" ${d.mode !== "copy" ? "selected" : ""}>synchronisieren</option>
+      <option value="copy" ${d.mode === "copy" ? "selected" : ""}>kopieren (nichts löschen)</option>
+    </select></div>
     <details style="margin-top:4px">
       <summary style="cursor:pointer;color:var(--muted);font-size:12.5px;padding:6px 0">Erweiterte Einstellungen</summary>
-      <div class="field" style="margin-top:10px"><label>Zusätzliche rclone-Flags (eine pro Zeile)</label><textarea data-mf="extra_flags">${esc((d.extra_flags || []).join("\n"))}</textarea></div>
+      <div style="margin-top:10px">${jobTimeoutFieldHtml(d)}</div>
+      <div class="fgrid">
+        <div class="field"><label>Gelöschtes nach</label><input type="text" data-mf="backup_dir" value="${esc(d.backup_dir)}" placeholder=".deleted/{timestamp}"></div>
+        <div class="field"><label>Start nach</label><input type="text" data-mf="startup" value="${esc(d.startup)}" placeholder="2min"></div>
+        <div class="field"><label>Transfers</label><input type="number" data-mf="transfers" value="${d.transfers ?? ""}"></div>
+        <div class="field"><label>Checkers</label><input type="number" data-mf="checkers" value="${d.checkers ?? ""}"></div>
+      </div>
+      ${scheduleHtml(d)}
+      <label class="check"><input type="checkbox" data-mf="watch" ${d.watch ? "checked" : ""}><span>Änderungen per inotify sofort abgleichen</span></label>
+      <div class="fgrid">
+        <div class="field"><label>Wächter-Debounce</label><input type="text" data-mf="watch_debounce" value="${esc(d.watch_debounce || "5s")}"></div>
+        <div class="field"><label>Wächter-Fallback</label><select data-mf="watch_fallback">
+          <option value="cron" ${d.watch_fallback !== "interval" && d.watch_fallback !== "none" ? "selected" : ""}>cron (Zeitplan bleibt)</option>
+          <option value="interval" ${d.watch_fallback === "interval" ? "selected" : ""}>eigener Intervall-Lauf</option>
+          <option value="none" ${d.watch_fallback === "none" ? "selected" : ""}>nur melden, kein Fallback</option>
+        </select></div>
+      </div>
+      ${jobExcludeFieldHtml(d)}
+      <div class="field"><label>Zusätzliche rclone-Flags (eine pro Zeile)</label><textarea data-mf="extra_flags">${esc((d.extra_flags || []).join("\n"))}</textarea></div>
     </details>
     <div class="result" id="modal-result"></div>
   </div>
@@ -1394,11 +1413,16 @@ function renderModal() {
     const title = sync
       ? (modal.data.id ? "Sync bearbeiten" : "Neuer Sync")
       : (modal.data.id ? "Backup bearbeiten" : "Neues Backup");
-    inner = `<div class="modal-head"><h3>${title}</h3><button class="icon-btn" data-close>✕</button></div>
+    const help = sync
+      ? "Ein Sync-Job gleicht einen Ordner mit rclone ab. Er ist unabhängig vom verschlüsselten Backup und nutzt dasselbe Ziel wie ein Backup."
+      : "Ein Backup-Job sichert eine oder mehrere Quellen in ein Ziel. Das restic-Passwort gehört zum Job und verschlüsselt das Repository im Ziel.";
+    inner = `<div class="modal-head"><h3>${title}${tip(help)}</h3><button class="icon-btn" data-close>✕</button></div>
       ${sync ? syncJobFormHtml(modal.data) : jobFormHtml(modal.data)}`;
   } else if (modal.kind === "pathpick") {
     const d = modal.data;
     const t = targetById(d.target_id);
+    const tAddr = t ? targetAddr(t) : "";
+    const pickHelp = `Ziel: ${targetName(d.target_id)} ${tAddr}. Wähle einen vorhandenen Ordner oder gib einen neuen Pfad ein. Ordner anklicken, um hineinzusehen. „Diesen Pfad wählen“ übernimmt den oben eingetragenen Pfad relativ zum Ziel; leer bedeutet die Wurzel des Ziels.`;
     const parts = d.path.split("/").filter(Boolean);
     let acc = "", crumbs = `<span data-tp-crumb="">Wurzel</span>`;
     for (const p of parts) {
@@ -1413,9 +1437,8 @@ function renderModal() {
         ${used.length ? `<span class="used" title="Dieser Ordner wird bereits von anderen Aufträgen genutzt">genutzt: ${esc(used.join(", "))}</span>` : ""}
       </div>`;
     }).join("");
-    inner = `<div class="modal-head"><h3>Ordner im Ziel wählen</h3><button class="icon-btn" data-close>✕</button></div>
+    inner = `<div class="modal-head"><h3>Ordner im Ziel wählen${tip(pickHelp)}</h3><button class="icon-btn" data-close>✕</button></div>
       <div class="modal-body">
-        <p class="subtitle">Ziel: <b>${esc(targetName(d.target_id))}</b> <span class="mono">${esc(t ? targetAddr(t) : "")}</span>. Wähle einen vorhandenen Ordner oder gib einen neuen Pfad ein.</p>
         <div class="field"><label>Pfad im Ziel</label>
           <div style="display:flex;gap:8px">
             <input type="text" id="tp-path" value="${esc(d.path)}" placeholder="Wurzel des Ziels" style="flex:1">
@@ -1431,7 +1454,6 @@ function renderModal() {
               ? `<div class="badtext" style="font-size:12px;padding:10px">${esc(d.error)}</div>`
               : (rows || '<div class="empty">Keine Unterordner vorhanden</div>')}
         </div>
-        <p class="hint">Ordner anklicken, um hineinzusehen. „Diesen Pfad wählen“ übernimmt den oben eingetragenen Pfad relativ zum Ziel; leer bedeutet die Wurzel des Ziels.</p>
         <div class="result" id="modal-result"></div>
       </div>
       <div class="modal-foot">
@@ -1441,11 +1463,10 @@ function renderModal() {
       </div>`;
   } else if (modal.kind === "scan") {
     const s = scanResult || {};
-    inner = `<div class="modal-head"><h3>Migration</h3><button class="icon-btn" data-close>✕</button></div>
+    const scanHelp = "Ziele werden immer automatisch aus rclone gelesen – dafür ist keine Migration nötig. Die Migration übernimmt vorhandene restic-/rclone-Aufträge aus cron/systemd, alte Pfade und legt für native restic-Repositories (s3:, sftp:, b2:, …) passende rclone-Remotes an. Danach wird mit restic geprüft; bei fehlenden Zugangsdaten bleibt der Auftrag native und es gibt einen Hinweis. Kein Lock-in: backsync legt nur normale restic-Repositories, rclone-Remotes und cron-Einträge an. Du kannst die App jederzeit löschen – restic, rclone und cron funktionieren unverändert weiter.";
+    inner = `<div class="modal-head"><h3>Migration${tip(scanHelp)}</h3><button class="icon-btn" data-close>✕</button></div>
       <div class="modal-body">
-        <p class="subtitle">Ziele werden immer automatisch aus rclone gelesen – dafür ist keine Migration nötig. Die Migration übernimmt vorhandene restic-/rclone-Aufträge aus cron/systemd, alte Pfade und legt für native restic-Repositories (s3:, sftp:, b2:, …) passende rclone-Remotes an. Danach wird mit restic geprüft; bei fehlenden Zugangsdaten bleibt der Auftrag native und es gibt einen Hinweis.</p>
-        <div class="notice"><b>Kein Lock-in:</b> backsync legt nur normale restic-Repositories, rclone-Remotes und cron-Einträge an. Du kannst die App jederzeit löschen – restic, rclone und cron funktionieren unverändert weiter.</div>
-        <div class="section-title" style="margin-top:18px">rclone-Ziele (automatisch, ohne Migration)</div>
+        <div class="section-title">rclone-Ziele (automatisch, ohne Migration)</div>
         ${targets().map(v => `<div class="scanline">${esc(v.name)} · ${esc(v.location)} <span style="color:var(--dim)">(${esc(v.storage)})</span></div>`).join("") || '<div class="empty">Keine rclone-Remotes gefunden</div>'}
         <div class="section-title" style="margin-top:18px">Aufträge aus cron (Migration)</div>
         ${(s.jobs || []).map(j => `<div class="scanline">${esc(j.kind)} · ${esc(j.name)} · ${esc(j.schedule)} · ${esc(j.source)}${j.target ? " → " + esc(j.target) : ""}</div>`).join("") || '<div class="empty">Keine importierbaren restic-/rclone-Zeilen</div>'}
@@ -1829,8 +1850,8 @@ function pageRestore() {
 
   return `
     <div class="hero" style="display:flex;align-items:flex-end;gap:20px">
-      <div style="flex:1"><h2>Wiederherstellen</h2>
-      <p>Snapshot wählen, Dateien ansehen und zurückholen.</p></div>
+      <div style="flex:1"><h2>Wiederherstellen ${tip("Snapshot wählen, Dateien ansehen und zurückholen.")}</h2>
+      </div>
       <select id="r-job" style="width:auto;min-width:200px">${jobs.map(j => `<option value="${esc(j.id)}" ${j.id === rs.job ? "selected" : ""}>${esc(j.name)}</option>`).join("")}</select>
       ${vids.length ? `<select id="r-vault" style="width:auto;min-width:160px">${vids.map(id => `<option value="${esc(id)}" ${id === rs.vault ? "selected" : ""}>${esc(targetName(id))}</option>`).join("")}</select>` : ""}
       <button class="btn ghost" id="r-load">Snapshots laden</button>
@@ -1954,21 +1975,19 @@ function pageHistory() {
 
   return `
     <div class="hero">
-      <h2>Verlauf</h2>
-      <p>Dateien über alle Snapshots durchsuchen und passende Versionen zurückholen.</p>
+      <h2>Verlauf ${tip("Dateien über alle Snapshots durchsuchen und passende Versionen zurückholen.")}</h2>
     </div>
     <div class="fgrid" style="align-items:end;margin-top:22px">
       <div class="field"><label>Backup-Job</label>
         <select id="h-job">${jobs.map(j => `<option value="${esc(j.id)}" ${j.id === hs.job ? "selected" : ""}>${esc(j.name)}</option>`).join("")}</select></div>
       ${vids.length ? `<div class="field"><label>Ziel</label><select id="h-vault">${vids.map(id => `<option value="${esc(id)}" ${id === hs.vault ? "selected" : ""}>${esc(targetName(id))}</option>`).join("")}</select></div>` : ""}
-      <div class="field"><label>Datei- oder Ordnername</label>
+      <div class="field"><label>Datei- oder Ordnername ${tip("Platzhalter: * für beliebig viele Zeichen, ? für genau eines. Die Suche läuft über alle Snapshots.")}</label>
         <div style="display:flex;gap:8px">
           <input type="text" id="h-query" value="${esc(hs.query)}" placeholder="z. B. Rechnung* oder *.pdf">
           <button class="btn" id="h-search">Suchen</button>
         </div>
       </div>
     </div>
-    <p class="hint" style="margin-top:0">Platzhalter: <code>*</code> beliebig viele Zeichen, <code>?</code> genau eines. Die Suche läuft über alle Snapshots.</p>
     <div class="section-title" style="margin-top:22px">${groups.length ? groups.length + " Treffer" : "Ergebnisse"}</div>
     ${groups.length ? `<div class="versions">${list}</div>` : '<div class="empty">Noch keine Suche</div>'}
     <div class="panel">
@@ -1995,19 +2014,23 @@ function pageSettings() {
   const s = cfg?.settings || {};
   return `
     <div class="hero" style="display:flex;align-items:flex-end;gap:20px">
-      <div style="flex:1"><h2>Einstellungen</h2>
-      <p>Konfiguration, Wächter und systemd.</p></div>
+      <div style="flex:1"><h2>Einstellungen ${tip("Konfiguration, Wächter, Migration und systemd.")}</h2>
+      </div>
       <button class="btn" id="save">Speichern</button>
     </div>
 
     <div class="panel">
-      <div class="section-title">Konfigurationsdatei</div>
+      <div class="section-title">Konfigurationsdatei ${tip("Alle Jobs, Ordner und Zeitpläne stehen in dieser Datei. Ein Editor genügt, um auch ohne Fenster zu arbeiten.")}</div>
       <div class="mono" style="color:var(--text);word-break:break-all">${esc(st ? st.config_path : "")}</div>
       <div style="display:flex;gap:8px;margin-top:14px">
         <button class="btn ghost sm" id="open-cfg">Ordner öffnen</button>
         <button class="btn ghost sm" id="copy-cfg">Pfad kopieren</button>
       </div>
-      <p class="hint">Alle Jobs, Ordner und Zeitpläne stehen in dieser Datei. Ein Editor genügt, um auch ohne Fenster zu arbeiten.</p>
+    </div>
+
+    <div class="panel">
+      <div class="section-title">Migration ${tip("Übernimmt vorhandene restic-/rclone-Aufträge aus cron/systemd, alte Pfade und legt für native restic-Repositories passende rclone-Remotes an. Ziele werden immer automatisch aus rclone gelesen – dafür ist keine Migration nötig.")}</div>
+      <button class="btn ghost" id="import-system">System durchsuchen &amp; importieren</button>
     </div>
 
     <div class="panel">
@@ -2023,8 +2046,7 @@ function pageSettings() {
     </div>
 
     <div class="panel">
-      <div class="section-title">Zeitpläne</div>
-      <p class="hint" style="margin:0 0 14px">Die Zeitpläne der Aufträge werden als cron-Einträge in die Benutzer-Crontab geschrieben und von dort auch wieder gelesen. Alternativ können systemd-Timer verwendet werden.</p>
+      <div class="section-title">Zeitpläne ${tip("Die Zeitpläne der Aufträge werden als cron-Einträge in die Benutzer-Crontab geschrieben und von dort auch wieder gelesen. Alternativ können systemd-Timer verwendet werden.")}</div>
       <div class="fgrid">
         <div class="field"><label>Zeitplanung</label><select data-sf="scheduler">
           <option value="cron" ${s.scheduler === "cron" ? "selected" : ""}>cron (Crontab)</option>
@@ -2035,7 +2057,6 @@ function pageSettings() {
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn" id="apply-units">Zeitpläne anwenden</button>
         <button class="btn ghost" id="read-cron">Aus cron lesen</button>
-        <button class="btn ghost" id="scan-system">System durchsuchen</button>
         <button class="btn ghost" id="disable-legacy">Alte Units abschalten</button>
         <button class="btn danger" id="remove-units">Alle entfernen</button>
       </div>
@@ -2329,10 +2350,6 @@ function wire() {
         r.innerHTML = `<div class="oktext">${n} Zeitplan${n === 1 ? "" : "e"} aus cron übernommen.</div><pre>${esc((read.entries || []).map(e => `${e.schedule} ${e.kind} ${e.id}`).join("\n") || "keine backsync-Einträge")}</pre>`;
         render();
       } catch (e) { r.innerHTML = `<div class="badtext">${esc(String(e))}</div>`; }
-    };
-    $("scan-system").onclick = async () => {
-      try { scanResult = await inv("system_scan"); modal = { kind: "scan", mode: "scan", data: {} }; renderModal(); }
-      catch (e) { toast(String(e), true); }
     };
     $("disable-legacy").onclick = async () => {
       try { const l = await inv("disable_legacy_units"); toast("Abgeschaltet: " + l.join(", ")); }

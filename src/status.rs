@@ -62,6 +62,7 @@ pub struct SyncStatus {
     pub mode: String,
     pub progress: String,
     pub error: String,
+    pub history: Vec<HistoryEntry>,
     #[serde(flatten)]
     pub unit: UnitInfo,
     /// Status des inotify-Wächters (leer, wenn `watch = false`).
@@ -389,16 +390,20 @@ pub fn collect(force: bool, network: bool) -> Status {
         } else if y.unit.result == "success" {
             s.jobs_ok += 1;
         }
+        s.history.extend(y.history.clone());
     }
     s.history.sort_by(|a, b| b.ts.cmp(&a.ts));
     s.history.truncate(14);
 
-    s.checks = s
-        .history
-        .iter()
-        .filter(|h| h.kind != "Backup")
-        .cloned()
-        .collect();
+    s.checks = {
+        let mut checks: Vec<HistoryEntry> = s
+            .restic
+            .iter()
+            .flat_map(|r| r.history.iter().filter(|h| h.kind != "Backup").cloned())
+            .collect();
+        checks.sort_by(|a, b| b.ts.cmp(&a.ts));
+        checks
+    };
 
     s.last_success = s
         .restic
@@ -690,19 +695,29 @@ fn history_from_log(log: &str, name: &str, kind: &str) -> Vec<HistoryEntry> {
                     last.when = exec::human(ts);
                 }
             }
-        } else if kind != "Backup" && t.starts_with("=== ") && t.contains("ende: Code 0") {
+        } else if kind != "Backup" && t.starts_with("=== ") && t.contains("ende: Code ") {
             let ts = t
                 .trim_start_matches("=== ")
                 .split_whitespace()
                 .next()
                 .unwrap_or("");
+            let code = t
+                .split("ende: Code ")
+                .nth(1)
+                .and_then(|x| x.split_whitespace().next())
+                .unwrap_or("");
+            let ok = code == "0";
             out.push(HistoryEntry {
                 kind: kind.into(),
                 name: name.into(),
-                detail: String::new(),
+                detail: if ok {
+                    String::new()
+                } else {
+                    format!("Code {}", code)
+                },
                 when: exec::human(ts),
                 ts: ts.to_string(),
-                status: "success".into(),
+                status: if ok { "success" } else { "failed" }.into(),
             });
         } else if t.contains("Fatal:") || t.contains("FEHLER") {
             out.push(HistoryEntry {
@@ -750,6 +765,28 @@ fn sync_status(cfg: &Config, job: &SyncJob) -> SyncStatus {
     } else {
         String::new()
     };
+    // Für Syncs reicht der letzte erfolgreiche Lauf plus alle seither
+    // fehlgeschlagenen Läufe; ältere Erfolge würden die Zeitleiste nur füllen.
+    let mut history = history_from_log(&log, &job.name, "Sync");
+    history.sort_by(|a, b| b.ts.cmp(&a.ts));
+    if let Some(idx) = history.iter().position(|h| h.status == "success") {
+        history.truncate(idx + 1);
+    }
+    history.truncate(8);
+    if unit.active {
+        let ts = exec::now_iso();
+        history.insert(
+            0,
+            HistoryEntry {
+                kind: "Sync".into(),
+                name: job.name.clone(),
+                detail: progress.clone(),
+                when: exec::human(&ts),
+                ts,
+                status: "running".into(),
+            },
+        );
+    }
     if let Some(line) = log
         .lines()
         .rev()
@@ -785,6 +822,7 @@ fn sync_status(cfg: &Config, job: &SyncJob) -> SyncStatus {
         mode: job.mode.clone(),
         progress,
         error: String::new(),
+        history,
         unit,
         watch,
     }
