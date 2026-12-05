@@ -558,10 +558,13 @@ pub fn run_watchdog(cfg: &Config) -> Result<i32, String> {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
             if let Some(code) = last_code(&text) {
                 if code != 0 {
-                    problems.push(format!(
-                        "{}: letzter Lauf fehlgeschlagen (Code {})",
-                        job.name, code
-                    ));
+                    let detail = crate::status::run_error_from_log(&text, "Backup");
+                    let msg = if detail.is_empty() {
+                        format!("letzter Lauf fehlgeschlagen (Code {})", code)
+                    } else {
+                        detail
+                    };
+                    problems.push(format!("{}: {}", job.name, msg));
                     continue;
                 }
             }
@@ -607,10 +610,13 @@ pub fn run_watchdog(cfg: &Config) -> Result<i32, String> {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
             if let Some(code) = last_code(&text) {
                 if code != 0 {
-                    problems.push(format!(
-                        "{}: letzter Lauf fehlgeschlagen (Code {})",
-                        job.name, code
-                    ));
+                    let detail = crate::status::run_error_from_log(&text, "Sync");
+                    let msg = if detail.is_empty() {
+                        format!("letzter Lauf fehlgeschlagen (Code {})", code)
+                    } else {
+                        detail
+                    };
+                    problems.push(format!("{}: {}", job.name, msg));
                     continue;
                 }
             }

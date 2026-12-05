@@ -382,6 +382,24 @@ async fn cancel_job(kind: String, id: String) -> Result<bool, String> {
         .ok_or_else(|| format!("unbekannter Job: {} {}", kind, id))?;
 
         let mut stopped = false;
+        // Bei Syncs zuerst den inotify-Wächter stoppen, sonst startet er den
+        // gerade abgebrochenen Lauf sofort wieder.
+        if kind == "sync" {
+            if let Some(job) = config::find_sync(&cfg, &id) {
+                if job.watch {
+                    let watch_unit = config::sync_watch_unit(job);
+                    if units::is_installed(&watch_unit) {
+                        let out = exec::run(
+                            "systemctl",
+                            &["--user", "stop", &watch_unit],
+                            &[],
+                            Duration::from_secs(20),
+                        );
+                        stopped |= out.ok();
+                    }
+                }
+            }
+        }
         if units::is_installed(&unit) {
             let out = exec::run(
                 "systemctl",
@@ -389,10 +407,10 @@ async fn cancel_job(kind: String, id: String) -> Result<bool, String> {
                 &[],
                 Duration::from_secs(20),
             );
-            stopped = out.ok();
+            stopped = out.ok() || stopped;
         }
         if matches!(kind.as_str(), "restic" | "sync") {
-            stopped |= exec::cancel_running(&runner::job_key(&kind, &id));
+            stopped = exec::cancel_running(&runner::job_key(&kind, &id)) || stopped;
         }
         Ok(stopped)
     })
