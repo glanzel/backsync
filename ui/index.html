@@ -674,7 +674,10 @@ function jobLastRun(kind, job) {
 function jobProgressHtml(kind, job) {
   const live = jobLive(kind, job);
   if (!live.active) return "";
-  return `<div class="prog">${esc(live.progress || "läuft …")}</div>`;
+  const progress = String(live.progress || "").trim();
+  if (progress) return `<div class="prog">${esc(progress)}</div>`;
+  const started = String(live.last || "").trim();
+  return `<div class="prog">${started && started !== "–" ? `läuft seit ${esc(started)}` : "läuft"} – warte auf Fortschritt …</div>`;
 }
 function jobErrorText(kind, job) {
   const live = jobLive(kind, job);
