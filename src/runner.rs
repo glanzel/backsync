@@ -194,7 +194,7 @@ pub fn sync_args(job: &SyncJob, stamp: &str) -> Vec<String> {
     a.push("--low-level-retries".into());
     a.push("10".into());
     a.push("--stats".into());
-    a.push("2m".into());
+    a.push("15s".into());
     a.push("--stats-one-line".into());
     a.push("-v".into());
     for f in &job.extra_flags {

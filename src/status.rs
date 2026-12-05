@@ -683,18 +683,21 @@ fn last_run_from_log(log: &str) -> String {
 }
 
 fn live_progress(log: &str) -> String {
-    log.lines()
-        .rev()
-        .take(200)
-        .find(|l| {
-            let l = l.trim();
-            l.contains("Files:")
-                || l.contains("processed")
-                || (l.contains('%') && (l.contains("GiB") || l.contains("MiB")))
-        })
-        .unwrap_or("")
-        .trim()
-        .to_string()
+    // Nur den aktuellen Lauf betrachten: Alte Fortschrittszeilen aus früheren
+    // Läufen stehen oberhalb der letzten Startzeile.
+    for line in log.lines().rev() {
+        let t = line.trim();
+        if t.starts_with("=== ") {
+            break;
+        }
+        if t.contains("Files:")
+            || t.contains("processed")
+            || (t.contains('%') && (t.contains("GiB") || t.contains("MiB") || t.contains("KiB")))
+        {
+            return t.to_string();
+        }
+    }
+    String::new()
 }
 
 /// Liefert eine kurze Erklärung zu bekannten Exit-Codes.
