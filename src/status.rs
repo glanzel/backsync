@@ -44,8 +44,10 @@ pub struct ResticStatus {
 #[derive(Serialize, Default, Clone)]
 pub struct HistoryEntry {
     pub kind: String,
+    pub job_id: String,
     pub name: String,
     pub detail: String,
+    pub error: String,
     pub when: String,
     #[serde(default)]
     pub ts: String,
@@ -291,6 +293,38 @@ fn remote_of(target: &str) -> Option<String> {
     None
 }
 
+/// Wählt die Zeitleiste: höchstens `max` Einträge, aber mindestens der
+/// neueste Lauf jedes Jobs.
+fn timeline_entries(mut entries: Vec<HistoryEntry>, max: usize) -> Vec<HistoryEntry> {
+    entries.sort_by(|a, b| b.ts.cmp(&a.ts));
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let key = if e.job_id.is_empty() {
+            format!("{}:{}", e.kind, e.name)
+        } else {
+            e.job_id.clone()
+        };
+        if !seen.iter().any(|k| k == &key) {
+            seen.push(key);
+            chosen.push(i);
+        }
+    }
+    let limit = max.max(chosen.len());
+    for (i, _) in entries.iter().enumerate() {
+        if chosen.len() >= limit {
+            break;
+        }
+        if !chosen.contains(&i) {
+            chosen.push(i);
+        }
+    }
+    chosen.sort_unstable();
+    let mut out: Vec<HistoryEntry> = chosen.into_iter().map(|i| entries[i].clone()).collect();
+    out.sort_by(|a, b| b.ts.cmp(&a.ts));
+    out
+}
+
 pub fn collect(force: bool, network: bool) -> Status {
     let cfg = config::load();
     let mut s = Status {
@@ -393,7 +427,7 @@ pub fn collect(force: bool, network: bool) -> Status {
         s.history.extend(y.history.clone());
     }
     s.history.sort_by(|a, b| b.ts.cmp(&a.ts));
-    s.history.truncate(14);
+    s.history = timeline_entries(s.history, 7);
 
     s.checks = {
         let mut checks: Vec<HistoryEntry> = s
@@ -569,17 +603,26 @@ fn restic_status(cfg: &Config, job: &ResticJob, force: bool, network: bool) -> R
     } else {
         String::new()
     };
-    let mut history = history_from_log(&log, &job.name, "Backup");
+    let mut history = history_from_log(&log, &job.id, &job.name, "Backup");
     for (kind, label) in [("check", "Prüfung"), ("prune", "Aufräumen")] {
         let p = config::log_path(cfg, kind, &job.id);
         if let Ok(text) = std::fs::read_to_string(&p) {
-            let mut extra = history_from_log(&text, &job.name, label);
+            let mut extra = history_from_log(&text, &job.id, &job.name, label);
             extra.truncate(2);
             history.extend(extra);
         }
     }
     history.sort_by(|a, b| b.ts.cmp(&a.ts));
     history.truncate(10);
+
+    if unit.failed {
+        let detail = run_error_from_log(&log, "Backup");
+        if !detail.is_empty() {
+            error = detail;
+        } else if error.is_empty() {
+            error = format!("Lauf fehlgeschlagen ({})", unit.result);
+        }
+    }
 
     if unit.last.trim().is_empty() || unit.last == "–" {
         unit.last = snapshot
@@ -654,11 +697,136 @@ fn live_progress(log: &str) -> String {
         .to_string()
 }
 
-/// Baut aus Logzeilen eine kurze Ereignisliste (Backups, Restores, Prüfungen).
-fn history_from_log(log: &str, name: &str, kind: &str) -> Vec<HistoryEntry> {
-    let mut out = Vec::new();
-    for line in log.lines().rev() {
+/// Liefert eine kurze Erklärung zu bekannten Exit-Codes.
+fn code_hint(kind: &str, code: &str) -> &'static str {
+    if kind == "Backup" {
+        match code {
+            "-1" => " – unerwartet beendet",
+            "3" => " – Backup unvollständig",
+            "10" => " – Repository nicht gefunden",
+            "11" => " – Repository ist gesperrt (alter Lock)",
+            "12" => " – falsches Passwort",
+            _ => "",
+        }
+    } else {
+        match code {
+            "-1" => " – unerwartet beendet",
+            "130" | "143" => " – Lauf abgebrochen",
+            _ => "",
+        }
+    }
+}
+
+/// Grobe Fortschrittszeilen tragen zu einer Fehlermeldung nichts bei.
+fn is_log_noise(line: &str) -> bool {
+    (line.contains("INFO  :")
+        && (line.contains("B /") || line.contains("ETA") || line.contains("nothing to transfer")))
+        || (line.starts_with("NOTICE:") && line.contains("symlink"))
+        || line.starts_with("Files:")
+        || line.starts_with("Dirs:")
+        || (line.contains("processed ") && line.contains(" files"))
+}
+
+/// Sammelt die Logzeilen direkt vor einem Fehler.
+fn error_detail_at(lines: &[&str], idx: usize, include_line: bool) -> String {
+    let mut out: Vec<String> = Vec::new();
+    if include_line {
+        let t = lines[idx].trim();
+        if !t.is_empty() && !is_log_noise(t) {
+            out.push(t.to_string());
+        }
+    }
+    for prev in lines[..idx].iter().rev() {
+        let p = prev.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if p.starts_with("=== ") {
+            break;
+        }
+        if is_log_noise(p) {
+            continue;
+        }
+        out.push(p.to_string());
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out.reverse();
+    out.join("\n")
+}
+
+/// Erkennt aus der zugehörigen Startzeile, welcher Schritt fehlgeschlagen ist.
+fn action_label(lines: &[&str], idx: usize, fallback: &str) -> String {
+    for line in lines[..idx].iter().rev() {
         let t = line.trim();
+        if let Some(rest) = t.strip_prefix("=== ") {
+            if let Some(pos) = rest.find("start:") {
+                let cmd = &rest[pos + "start:".len()..];
+                if cmd.contains(" forget") || cmd.contains(" prune") {
+                    return "Aufräumen".into();
+                }
+                if cmd.contains(" check") {
+                    return "Prüfung".into();
+                }
+                if cmd.contains(" backup") {
+                    return "Backup".into();
+                }
+                if cmd.contains("rclone") {
+                    return "Sync".into();
+                }
+            }
+            break;
+        }
+    }
+    fallback.into()
+}
+
+/// Baut aus dem Log eine verständliche Fehlermeldung für den letzten Lauf.
+pub fn run_error_from_log(log: &str, kind: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    for idx in (0..lines.len()).rev() {
+        let t = lines[idx].trim();
+        if let Some(pos) = t.find("ende: Code ") {
+            let code = t[pos + "ende: Code ".len()..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if code == "0" {
+                continue;
+            }
+            let detail = error_detail_at(&lines, idx, false);
+            let label = action_label(&lines, idx, kind);
+            let mut msg = format!(
+                "{} fehlgeschlagen (Code {}){}",
+                label,
+                code,
+                code_hint(kind, code)
+            );
+            if !detail.is_empty() {
+                msg.push('\n');
+                msg.push_str(&detail);
+            }
+            return msg;
+        }
+        if t.contains("Fatal:") || t.contains("FEHLER") {
+            let detail = error_detail_at(&lines, idx, true);
+            return if detail.is_empty() {
+                t.to_string()
+            } else {
+                detail
+            };
+        }
+    }
+    String::new()
+}
+
+/// Baut aus Logzeilen eine kurze Ereignisliste (Backups, Restores, Prüfungen).
+fn history_from_log(log: &str, job_id: &str, name: &str, kind: &str) -> Vec<HistoryEntry> {
+    let lines: Vec<&str> = log.lines().collect();
+    let mut out = Vec::new();
+    for idx in (0..lines.len()).rev() {
+        let t = lines[idx].trim();
         if out.len() >= 8 {
             break;
         }
@@ -670,12 +838,14 @@ fn history_from_log(log: &str, name: &str, kind: &str) -> Vec<HistoryEntry> {
                 .unwrap_or("");
             out.push(HistoryEntry {
                 kind: kind.into(),
+                job_id: job_id.into(),
                 name: name.into(),
                 detail: if id.is_empty() {
                     String::new()
                 } else {
                     id.to_string()
                 },
+                error: String::new(),
                 when: String::new(),
                 ts: String::new(),
                 status: "success".into(),
@@ -695,7 +865,7 @@ fn history_from_log(log: &str, name: &str, kind: &str) -> Vec<HistoryEntry> {
                     last.when = exec::human(ts);
                 }
             }
-        } else if kind != "Backup" && t.starts_with("=== ") && t.contains("ende: Code ") {
+        } else if t.starts_with("=== ") && t.contains("ende: Code ") {
             let ts = t
                 .trim_start_matches("=== ")
                 .split_whitespace()
@@ -707,23 +877,57 @@ fn history_from_log(log: &str, name: &str, kind: &str) -> Vec<HistoryEntry> {
                 .and_then(|x| x.split_whitespace().next())
                 .unwrap_or("");
             let ok = code == "0";
+            if ok && kind == "Backup" {
+                continue;
+            }
+            let detail = if ok {
+                String::new()
+            } else {
+                error_detail_at(&lines, idx, false)
+            };
+            let summary = format!(
+                "{} fehlgeschlagen (Code {}){}",
+                action_label(&lines, idx, kind),
+                code,
+                code_hint(kind, code)
+            );
+            let label = if ok {
+                kind.to_string()
+            } else {
+                action_label(&lines, idx, kind)
+            };
             out.push(HistoryEntry {
-                kind: kind.into(),
+                kind: label,
+                job_id: job_id.into(),
                 name: name.into(),
                 detail: if ok {
                     String::new()
                 } else {
                     format!("Code {}", code)
                 },
+                error: if ok {
+                    String::new()
+                } else if detail.is_empty() {
+                    summary
+                } else {
+                    format!("{}\n{}", summary, detail)
+                },
                 when: exec::human(ts),
                 ts: ts.to_string(),
                 status: if ok { "success" } else { "failed" }.into(),
             });
         } else if t.contains("Fatal:") || t.contains("FEHLER") {
+            let detail = error_detail_at(&lines, idx, true);
             out.push(HistoryEntry {
                 kind: kind.into(),
+                job_id: job_id.into(),
                 name: name.into(),
                 detail: t.chars().take(120).collect(),
+                error: if detail.is_empty() {
+                    t.to_string()
+                } else {
+                    detail
+                },
                 when: String::new(),
                 ts: String::new(),
                 status: "failed".into(),
@@ -765,9 +969,19 @@ fn sync_status(cfg: &Config, job: &SyncJob) -> SyncStatus {
     } else {
         String::new()
     };
+    let error = if unit.failed {
+        let detail = run_error_from_log(&log, "Sync");
+        if detail.is_empty() {
+            format!("Lauf fehlgeschlagen ({})", unit.result)
+        } else {
+            detail
+        }
+    } else {
+        String::new()
+    };
     // Für Syncs reicht der letzte erfolgreiche Lauf plus alle seither
     // fehlgeschlagenen Läufe; ältere Erfolge würden die Zeitleiste nur füllen.
-    let mut history = history_from_log(&log, &job.name, "Sync");
+    let mut history = history_from_log(&log, &job.id, &job.name, "Sync");
     history.sort_by(|a, b| b.ts.cmp(&a.ts));
     if let Some(idx) = history.iter().position(|h| h.status == "success") {
         history.truncate(idx + 1);
@@ -779,8 +993,10 @@ fn sync_status(cfg: &Config, job: &SyncJob) -> SyncStatus {
             0,
             HistoryEntry {
                 kind: "Sync".into(),
+                job_id: job.id.clone(),
                 name: job.name.clone(),
                 detail: progress.clone(),
+                error: String::new(),
                 when: exec::human(&ts),
                 ts,
                 status: "running".into(),
@@ -821,7 +1037,7 @@ fn sync_status(cfg: &Config, job: &SyncJob) -> SyncStatus {
         target: job.target.clone(),
         mode: job.mode.clone(),
         progress,
-        error: String::new(),
+        error,
         history,
         unit,
         watch,

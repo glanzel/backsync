@@ -54,6 +54,14 @@ fn kill_group(pgid: i32) {
         .status();
 }
 
+fn kill_group_hard(pgid: i32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", pgid)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Laufende Prozessgruppen, die aus der Oberfläche gestartet wurden.
 /// Schlüssel ist z. B. `restic:dokumente`. Nur so lässt sich ein Lauf, der
 /// nicht über systemd läuft, gezielt wieder abbrechen.
@@ -175,9 +183,18 @@ pub fn cancel_running(key: &str) -> bool {
     match pid {
         Some(pid) => {
             kill_group(pid);
+            // Kurz auf das saubere Ende warten; danach hart nachfassen.
+            for _ in 0..20 {
+                if !pid_alive(pid) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            if pid_alive(pid) {
+                kill_group_hard(pid);
+                thread::sleep(Duration::from_millis(100));
+            }
             let _ = fs::remove_file(pid_file(key));
-            // Kurz warten, damit die Anzeige nicht sofort wieder „läuft“ meldet.
-            thread::sleep(Duration::from_millis(300));
             true
         }
         None => false,
