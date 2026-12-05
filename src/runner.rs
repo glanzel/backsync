@@ -297,6 +297,33 @@ fn refresh_alarm_after_success(cfg: &Config) {
         .spawn();
 }
 
+/// Entfernt veraltete restic-Locks. `restic unlock` lässt Locks laufender
+/// Prozesse stehen und räumt nur die auf, deren Prozess nicht mehr existiert.
+pub fn restic_unlock(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
+    let bin = restic_bin(cfg);
+    let env = restic_env(cfg, job);
+    let log = config::log_path(cfg, "restic", &job.id);
+    let args = ["unlock".to_string()];
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = exec::run(
+        &bin,
+        &args_ref,
+        &env,
+        Duration::from_secs(300),
+    );
+    let mut text = out.stdout.trim().to_string();
+    if !out.stderr.trim().is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(out.stderr.trim());
+    }
+    if !text.is_empty() {
+        exec::append_log(&log, &format!("restic unlock: {}", text));
+    }
+    Ok(out.code)
+}
+
 fn run_restic_target(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
     let bin = restic_bin(cfg);
     let env = restic_env(cfg, job);
@@ -305,10 +332,12 @@ fn run_restic_target(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
     if exec::is_running(&key) {
         return Err(format!("{}: läuft bereits", job.name));
     }
+    // Ein abgebrochener oder abgestürzter Lauf kann einen Lock hinterlassen.
+    let _ = restic_unlock(cfg, job);
     let env_refs: Vec<(&str, String)> = env.clone();
     let args = restic_args_backup(job);
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let code = exec::run_logged(
+    let mut code = exec::run_logged(
         &bin,
         &args_ref,
         &env_refs,
@@ -316,6 +345,17 @@ fn run_restic_target(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
         &log,
         Some(&key),
     )?;
+    if code == 11 {
+        let _ = restic_unlock(cfg, job);
+        code = exec::run_logged(
+            &bin,
+            &args_ref,
+            &env_refs,
+            restic_timeout(job),
+            &log,
+            Some(&key),
+        )?;
+    }
     if code != 0 {
         return Ok(code);
     }
@@ -329,14 +369,26 @@ fn run_restic_target(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
     }
     let forget = restic_args_forget(job);
     let forget_ref: Vec<&str> = forget.iter().map(|s| s.as_str()).collect();
-    exec::run_logged(
+    let mut code = exec::run_logged(
         &bin,
         &forget_ref,
         &env_refs,
         Duration::from_secs(3600),
         &log,
         Some(&key),
-    )
+    )?;
+    if code == 11 {
+        let _ = restic_unlock(cfg, job);
+        code = exec::run_logged(
+            &bin,
+            &forget_ref,
+            &env_refs,
+            Duration::from_secs(3600),
+            &log,
+            Some(&key),
+        )?;
+    }
+    Ok(code)
 }
 
 pub fn run_sync_job(cfg: &Config, job: &SyncJob) -> Result<i32, String> {
@@ -877,6 +929,7 @@ pub fn restic_check(cfg: &Config, job: &ResticJob, read_data: bool) -> Result<i3
     let bin = restic_bin(cfg);
     let env = restic_env(cfg, job);
     let log = config::log_path(cfg, "check", &job.id);
+    let _ = restic_unlock(cfg, job);
     let mut args = vec!["check".to_string()];
     if read_data {
         args.push("--read-data-subset".into());
@@ -898,6 +951,7 @@ pub fn restic_prune(cfg: &Config, job: &ResticJob) -> Result<i32, String> {
     let bin = restic_bin(cfg);
     let env = restic_env(cfg, job);
     let log = config::log_path(cfg, "prune", &job.id);
+    let _ = restic_unlock(cfg, job);
     let args = ["prune".to_string()];
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     exec::run_logged(

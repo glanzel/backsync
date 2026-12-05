@@ -382,8 +382,20 @@ async fn cancel_job(kind: String, id: String) -> Result<bool, String> {
         .ok_or_else(|| format!("unbekannter Job: {} {}", kind, id))?;
 
         let mut stopped = false;
-        // Bei Syncs zuerst den inotify-Wächter stoppen, sonst startet er den
-        // gerade abgebrochenen Lauf sofort wieder.
+        if units::is_installed(&unit) {
+            let out = exec::run(
+                "systemctl",
+                &["--user", "stop", &unit],
+                &[],
+                Duration::from_secs(20),
+            );
+            stopped = out.ok();
+        }
+        if matches!(kind.as_str(), "restic" | "sync") {
+            stopped = exec::cancel_running(&runner::job_key(&kind, &id)) || stopped;
+        }
+        // Den Wächter erst nach dem Lauf stoppen: So kann der Runner noch ein
+        // sauberes Ende in das Log schreiben und startet nicht sofort neu.
         if kind == "sync" {
             if let Some(job) = config::find_sync(&cfg, &id) {
                 if job.watch {
@@ -400,17 +412,12 @@ async fn cancel_job(kind: String, id: String) -> Result<bool, String> {
                 }
             }
         }
-        if units::is_installed(&unit) {
-            let out = exec::run(
-                "systemctl",
-                &["--user", "stop", &unit],
-                &[],
-                Duration::from_secs(20),
-            );
-            stopped = out.ok() || stopped;
-        }
-        if matches!(kind.as_str(), "restic" | "sync") {
-            stopped = exec::cancel_running(&runner::job_key(&kind, &id)) || stopped;
+        if kind == "restic" {
+            if let Some(job) = config::find_restic(&cfg, &id) {
+                for target in config::resolved_restic_jobs(&cfg, job) {
+                    let _ = runner::restic_unlock(&cfg, &target);
+                }
+            }
         }
         Ok(stopped)
     })
