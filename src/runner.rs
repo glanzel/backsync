@@ -192,7 +192,11 @@ pub fn sync_args(job: &SyncJob, stamp: &str) -> Vec<String> {
     a.push("--retries".into());
     a.push("3".into());
     a.push("--low-level-retries".into());
-    a.push("10".into());
+    a.push("20".into());
+    a.push("--timeout".into());
+    a.push("10m".into());
+    a.push("--contimeout".into());
+    a.push("1m".into());
     a.push("--stats".into());
     a.push("15s".into());
     a.push("--stats-one-line".into());

@@ -692,6 +692,7 @@ fn live_progress(log: &str) -> String {
         }
         if t.contains("Files:")
             || t.contains("processed")
+            || (t.contains("B /") && t.contains("ETA"))
             || (t.contains('%') && (t.contains("GiB") || t.contains("MiB") || t.contains("KiB")))
         {
             return t.to_string();
@@ -1006,13 +1007,7 @@ fn sync_status(cfg: &Config, job: &SyncJob) -> SyncStatus {
             },
         );
     }
-    if let Some(line) = log
-        .lines()
-        .rev()
-        .find(|l| l.contains("Sync fertig") || l.contains("Transferred:"))
-    {
-        unit.tail = line.trim().to_string();
-    }
+    unit.tail = exec::tail(&log_path, 8);
     if unit.last.trim().is_empty() || unit.last == "–" {
         unit.last = last_run_from_log(&log);
     }

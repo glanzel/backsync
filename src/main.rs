@@ -425,6 +425,23 @@ async fn cancel_job(kind: String, id: String) -> Result<bool, String> {
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn job_log(kind: String, id: String, lines: Option<usize>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = config::load();
+        let path = match kind.as_str() {
+            "restic" => config::log_path(&cfg, "restic", &id),
+            "sync" => config::log_path(&cfg, "sync", &id),
+            "check" => config::log_path(&cfg, "check", &id),
+            "prune" => config::log_path(&cfg, "prune", &id),
+            _ => return Err(format!("unbekannter Job: {} {}", kind, id)),
+        };
+        Ok(exec::tail(&path, lines.unwrap_or(300)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Öffnet einen möglichst natives Ordner-Auswahldialog. Gibt bei Abbruch
 /// eine leere Liste zurück.
 fn pick_dirs(multiple: bool) -> Result<Vec<String>, String> {
@@ -1446,6 +1463,7 @@ fn run_ui() {
             disable_legacy_units,
             run_job,
             cancel_job,
+            job_log,
             pick_folder,
             pick_folders,
             add_paths,
