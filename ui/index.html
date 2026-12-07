@@ -674,6 +674,7 @@ function jobTargetText(kind, job) {
     base = names.length ? names.join(", ") : "kein Ziel";
   } else {
     base = job.target_id ? targetName(job.target_id) : (job.target || "kein Ziel");
+    if (!job.target_path) base += " · Zielwurzel";
   }
   return job.target_path ? `${base} · ${job.target_path}` : base;
 }
@@ -1398,7 +1399,7 @@ function jobTimeoutFieldHtml(d) {
 function jobTargetFieldsHtml(d) {
   return `<div class="fgrid">
     <div class="field"><label>Ziel ${tip("Gemeinsamer Speicherort für Backup und Sync (rclone-Remote oder lokaler Ordner). Der Pfad darin gehört zum Job, damit mehrere Jobs dasselbe Ziel nutzen können.")}</label>${targetSelectHtml(d)}</div>
-    <div class="field"><label>Pfad im Ziel (optional)</label>
+    <div class="field"><label>Pfad im Ziel (optional) ${tip("Leer = Wurzel des Ziels. Bei einem Sync können dadurch andere Daten im Ziel gelöscht oder in den Papierkorb verschoben werden.")}</label>
       <div style="display:flex;gap:8px">
         <input type="text" data-mf="target_path" value="${esc(d.target_path || "")}" placeholder="z. B. backups/restic" style="flex:1">
         <button class="btn ghost sm" type="button" data-pick-job-target>Wählen</button>
@@ -1557,7 +1558,7 @@ function renderModal() {
   } else if (modal.kind === "log") {
     const d = modal.data;
     const title = d.job.name || d.id || "Job";
-    inner = `<div class="modal-head"><h3>Log: ${esc(title)}</h3><button class="icon-btn" data-close>✕</button></div>
+    inner = `<div class="modal-head"><h3>Log: ${esc(title)}${tip("Neueste Zeilen zuerst – nur der aktuelle bzw. letzte Lauf.")}</h3><button class="icon-btn" data-close>✕</button></div>
       <div class="modal-body">
         ${d.loading
           ? '<div class="empty">Log wird geladen …</div>'
@@ -2292,6 +2293,12 @@ async function saveCfg(msg) {
 }
 
 async function doRun(kind, id) {
+  if (kind === "sync") {
+    const job = (cfg?.sync || []).find(j => j.id === id);
+    if (job && job.mode !== "copy" && !job.target_path) {
+      if (!confirm("Dieser Sync nutzt die Wurzel des Ziels. Andere Daten im Ziel können gelöscht oder in den Papierkorb verschoben werden. Fortfahren?")) return;
+    }
+  }
   const key = `${kind}:${id}`;
   manualRuns.set(key, { at: Date.now(), seen: false });
   try {

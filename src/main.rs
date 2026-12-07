@@ -436,7 +436,16 @@ async fn job_log(kind: String, id: String, lines: Option<usize>) -> Result<Strin
             "prune" => config::log_path(&cfg, "prune", &id),
             _ => return Err(format!("unbekannter Job: {} {}", kind, id)),
         };
-        Ok(exec::tail(&path, lines.unwrap_or(300)))
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let all: Vec<&str> = text.lines().collect();
+        // Nur den letzten Lauf zeigen, nicht den Anfang des gesamten Logs.
+        let start = all
+            .iter()
+            .rposition(|l| l.trim_start().starts_with("=== ") && l.contains("start:"))
+            .unwrap_or(0);
+        let take = lines.unwrap_or(300).max(1);
+        let out: Vec<&str> = all[start..].iter().rev().take(take).cloned().collect();
+        Ok(out.join("\n"))
     })
     .await
     .map_err(|e| e.to_string())?
