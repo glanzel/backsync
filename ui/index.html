@@ -272,6 +272,11 @@
     padding: 12px; font-size: 11.5px; max-height: 300px; overflow: auto;
     white-space: pre-wrap; color: #e8b4b2; margin: 0; line-height: 1.5;
   }
+  .logbox {
+    background: #0a0e12; border: 1px solid var(--line); border-radius: 7px;
+    padding: 12px; font-size: 11px; max-height: 52vh; overflow: auto;
+    white-space: pre-wrap; color: var(--muted); margin: 0; line-height: 1.45;
+  }
   .oktext { color: var(--green); }
   .badtext { color: var(--red); }
   .live { color: var(--dim); font-size: 12px; }
@@ -313,6 +318,10 @@
   .jobrow .sub { font-size: 12px; color: var(--dim); margin-top: 3px; line-height: 1.5; }
   .jobrow .sub b { color: var(--muted); font-weight: 550; }
   .jobrow .prog { font-size: 11.5px; color: var(--teal-light); margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .pbar { height: 5px; background: #1a2229; border-radius: 99px; overflow: hidden; margin-top: 7px; max-width: 560px; }
+  .pbar > div { height: 100%; background: var(--teal-light); transition: width .3s; }
+  .pbar.indeterminate > div { width: 32%; animation: pbar 1.2s ease-in-out infinite; }
+  @keyframes pbar { 0% { transform: translateX(-110%); } 100% { transform: translateX(340%); } }
   .errline { font-size: 11.5px; color: var(--red); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .jobrow .when { font-size: 12px; color: var(--dim); text-align: right; white-space: nowrap; }
   .jobrow .when .lbl { display: block; font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: #52606c; }
@@ -419,6 +428,7 @@ let jobFilter = "all";
 let modal = null;
 let scanResult = null;
 let rcloneConfigs = {};
+const manualRuns = new Map();
 
 const pages = [
   ["overview", "Übersicht"],
@@ -673,11 +683,40 @@ function jobLastRun(kind, job) {
 }
 function jobProgressHtml(kind, job) {
   const live = jobLive(kind, job);
-  if (!live.active) return "";
+  const key = `${kind}:${job.id}`;
+  const manual = manualRuns.has(key);
+  if (!live.active && !manual) return "";
   const progress = String(live.progress || "").trim();
-  if (progress) return `<div class="prog">${esc(progress)}</div>`;
   const started = String(live.last || "").trim();
-  return `<div class="prog">${started && started !== "–" ? `läuft seit ${esc(started)}` : "läuft"} – warte auf Fortschritt …</div>`;
+  const base = live.active
+    ? (started && started !== "–" ? `läuft seit ${started}` : "läuft")
+    : "wird gestartet …";
+  if (manual) {
+    const pct = progressPercent(progress);
+    const bar = pct == null
+      ? '<div class="pbar indeterminate"><div></div></div>'
+      : `<div class="pbar"><div style="width:${pct}%"></div></div>`;
+    const detail = progress ? ` · ${esc(progress)}` : (live.active ? " – warte auf Fortschritt …" : "");
+    return `${bar}<div class="prog">${esc(base)}${detail}</div>`;
+  }
+  return `<div class="prog">${esc(base)}${progress ? ` · ${esc(progress)}` : ""}</div>`;
+}
+function progressPercent(text) {
+  const m = String(text || "").match(/(\d+(?:[.,]\d+)?)\s*%/);
+  if (!m) return null;
+  return Math.max(0, Math.min(100, Number(m[1].replace(",", "."))));
+}
+function pruneManualRuns() {
+  const now = Date.now();
+  for (const [key, info] of manualRuns) {
+    const [kind, id] = key.split(":");
+    const live = kind === "restic" ? stRestic(id) : stSync(id);
+    if (live.active) {
+      info.seen = true;
+      continue;
+    }
+    if (info.seen || now - info.at > 10000) manualRuns.delete(key);
+  }
 }
 function jobErrorText(kind, job) {
   const live = jobLive(kind, job);
@@ -802,6 +841,7 @@ function jobRow(kind, job) {
     </div>
     <div class="when"><span class="lbl">Letzter Lauf</span>${esc(running ? "läuft" : (live.last || "–"))}</div>
     <div class="acts">
+      <button class="btn ghost sm" data-log-job="${kind}" data-id="${esc(job.id)}">Log</button>
       ${live.failed || live.error ? `<button class="btn danger sm" data-error-job="${kind}" data-id="${esc(job.id)}">Fehler</button>` : ""}
       ${running
         ? `<button class="btn danger sm" data-cancel="${kind}" data-id="${esc(job.id)}">Abbrechen</button>`
@@ -1153,6 +1193,25 @@ function openErrorModal(kind, id, entry) {
   renderModal();
 }
 
+async function openLogModal(kind, id) {
+  const list = kind === "restic" ? (cfg?.restic || []) : (cfg?.sync || []);
+  const job = list.find(j => j.id === id) || {};
+  modal = { kind: "log", data: { kind, id, job, log: "", loading: true } };
+  renderModal();
+  try {
+    const log = await inv("job_log", { kind, id, lines: 400 });
+    if (!modal || modal.kind !== "log") return;
+    modal.data.log = log || "(Log ist leer)";
+    modal.data.loading = false;
+    renderModal();
+  } catch (e) {
+    if (!modal || modal.kind !== "log") return;
+    modal.data.log = String(e);
+    modal.data.loading = false;
+    renderModal();
+  }
+}
+
 const STORAGE_TYPES = [
   ["local", "Lokaler Ordner / Netzwerkpfad"],
   ["s3", "S3-kompatibler Objektspeicher"],
@@ -1489,10 +1548,25 @@ function renderModal() {
       </div>
       <div class="modal-foot">
         <button class="btn ghost" data-close>Schließen</button>
+        <button class="btn ghost" data-error-log>Log anzeigen</button>
         <div class="grow"></div>
         ${live.active
           ? `<button class="btn danger" data-error-cancel>Lauf abbrechen</button>`
           : `<button class="btn" data-error-run>Jetzt starten</button>`}
+      </div>`;
+  } else if (modal.kind === "log") {
+    const d = modal.data;
+    const title = d.job.name || d.id || "Job";
+    inner = `<div class="modal-head"><h3>Log: ${esc(title)}</h3><button class="icon-btn" data-close>✕</button></div>
+      <div class="modal-body">
+        ${d.loading
+          ? '<div class="empty">Log wird geladen …</div>'
+          : `<pre class="logbox">${esc(d.log)}</pre>`}
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" data-close>Schließen</button>
+        <div class="grow"></div>
+        <button class="btn" data-log-refresh ${d.loading ? "disabled" : ""}>Aktualisieren</button>
       </div>`;
   } else if (modal.kind === "pathpick") {
     const d = modal.data;
@@ -1901,6 +1975,16 @@ function wireModal() {
     await doRun(modal.data.kind, modal.data.id);
     closeModal();
   };
+  const errLog = root.querySelector("[data-error-log]");
+  if (errLog) errLog.onclick = () => {
+    const d = modal.data;
+    openLogModal(d.kind, d.id);
+  };
+  const logRefresh = root.querySelector("[data-log-refresh]");
+  if (logRefresh) logRefresh.onclick = () => {
+    const d = modal.data;
+    openLogModal(d.kind, d.id);
+  };
   const imp = $("do-import"); if (imp) imp.onclick = async () => {
     const slot = $("modal-result");
     if (slot) slot.innerHTML = '<span class="live">migriere …</span>';
@@ -2208,20 +2292,34 @@ async function saveCfg(msg) {
 }
 
 async function doRun(kind, id) {
+  const key = `${kind}:${id}`;
+  manualRuns.set(key, { at: Date.now(), seen: false });
   try {
     await inv("run_job", { kind, id });
     toast("gestartet");
     syncActiveTimer(true);
-    await loadFast(); wasActive = activeKeys(st); render();
-    setTimeout(async () => { await loadFast(); wasActive = activeKeys(st); syncActiveTimer(wasActive.size > 0); render(); }, 1500);
-  } catch (e) { toast(String(e), true); }
+    await loadFast(); pruneManualRuns(); wasActive = activeKeys(st); render();
+    setTimeout(async () => { await loadFast(); pruneManualRuns(); wasActive = activeKeys(st); syncActiveTimer(wasActive.size > 0); render(); }, 1500);
+  } catch (e) { manualRuns.delete(key); toast(String(e), true); }
 }
 
 async function doCancel(kind, id) {
+  const key = `${kind}:${id}`;
+  manualRuns.delete(key);
   try {
-    const stopped = await inv("cancel_job", { kind, id });
-    toast(stopped ? "Lauf gestoppt" : "Es läuft gerade nichts");
-    await loadFast(); wasActive = activeKeys(st); syncActiveTimer(wasActive.size > 0); render();
+    toast("stoppe …");
+    let stopped = await inv("cancel_job", { kind, id });
+    await loadFast();
+    let live = kind === "restic" ? stRestic(id) : stSync(id);
+    if (live.active) {
+      stopped = await inv("cancel_job", { kind, id }) || stopped;
+      await loadFast();
+      live = kind === "restic" ? stRestic(id) : stSync(id);
+    }
+    toast(stopped ? "Lauf gestoppt" : (live.active ? "Lauf reagiert nicht – Log prüfen" : "Es läuft gerade nichts"), !!live.active);
+    wasActive = activeKeys(st);
+    syncActiveTimer(wasActive.size > 0);
+    render();
     setTimeout(async () => { await loadFull(true); wasActive = activeKeys(st); syncActiveTimer(wasActive.size > 0); render(); }, 1200);
   } catch (e) { toast(String(e), true); }
 }
@@ -2265,6 +2363,10 @@ function wire() {
   document.querySelectorAll("[data-error-job]").forEach(b => b.onclick = (ev) => {
     ev.stopPropagation();
     openErrorModal(b.dataset.errorJob, b.dataset.id);
+  });
+  document.querySelectorAll("[data-log-job]").forEach(b => b.onclick = (ev) => {
+    ev.stopPropagation();
+    openLogModal(b.dataset.logJob, b.dataset.id);
   });
   document.querySelectorAll("[data-del-job]").forEach(b => b.onclick = async () => {
     if (!confirm("Diesen Backup-Job löschen? Die Snapshots im Ziel bleiben erhalten.")) return;
@@ -2540,6 +2642,7 @@ async function handleStatusChanged() {
   statusBusy = true;
   try {
     await loadFast();
+    pruneManualRuns();
     const now = activeKeys(st);
     let ended = false;
     for (const k of wasActive) if (!now.has(k)) ended = true;
