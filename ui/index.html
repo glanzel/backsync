@@ -645,7 +645,8 @@ function rail() {
     </div>`;
   }).join("");
 
-  $("rail").innerHTML = `
+  const el = $("rail");
+  const html = `
     <div class="gauge">
       <div class="ring" style="--p:${pct}%"><span>${pct}%</span></div>
       <div><div class="lbl">geschützt</div><div class="val">${protects ? "Alles aktuell" : "prüfen"}</div></div>
@@ -653,7 +654,10 @@ function rail() {
     <h4>Zeitleiste</h4>
     ${items || '<div class="tn" style="padding:6px 0">Noch keine Läufe</div>'}
   `;
-  $("rail").querySelectorAll("[data-hist-index]").forEach(el => el.onclick = () => {
+  if (el._html === html) return;
+  el._html = html;
+  el.innerHTML = html;
+  el.querySelectorAll("[data-hist-index]").forEach(el => el.onclick = () => {
     const h = (st?.history || [])[Number(el.dataset.histIndex)];
     if (!h) return;
     const kind = h.kind === "Sync" ? "sync" : "restic";
@@ -834,45 +838,64 @@ function pageOverview() {
 }
 
 /* ================= Jobs ================= */
+function jobSubHtml(kind, job) {
+  const live = jobLive(kind, job);
+  const running = !!live.active;
+  const target = jobTargetText(kind, job);
+  const sources = jobSourcesText(kind, job);
+  return `<b>${esc(sources)}</b> → ${esc(target)} · ${esc(jobScheduleLabel(job))}${kind === "sync" && job.mode === "copy" ? " · kopieren" : ""}${running ? " · läuft gerade" : ""}`;
+}
+
+function jobActsKey(kind, job) {
+  const live = jobLive(kind, job);
+  return `${live.active ? 1 : 0}|${live.failed ? 1 : 0}|${live.error ? 1 : 0}|${job.enabled ? 1 : 0}`;
+}
+
+function jobActsHtml(kind, job) {
+  const live = jobLive(kind, job);
+  const running = !!live.active;
+  const editAttr = kind === "restic" ? "data-edit-job" : "data-edit-sync";
+  const copyAttr = kind === "restic" ? "data-copy-job" : "data-copy-sync";
+  const delAttr = kind === "restic" ? "data-del-job" : "data-del-sync";
+  return `${running
+    ? `<button class="btn danger sm" data-cancel="${kind}" data-id="${esc(job.id)}">Abbrechen</button>`
+    : `<button class="btn sm" data-run="${kind}" data-id="${esc(job.id)}" ${job.enabled ? "" : "disabled"}>${kind === "restic" ? "Jetzt sichern" : "Jetzt abgleichen"}</button>`}
+    <button class="btn ghost sm icon" data-log-job="${kind}" data-id="${esc(job.id)}" title="Log anzeigen" aria-label="Log anzeigen">${icon("log")}</button>
+    ${live.failed || live.error ? `<button class="btn danger sm icon" data-error-job="${kind}" data-id="${esc(job.id)}" title="Fehlerdetails" aria-label="Fehlerdetails">${icon("error")}</button>` : ""}
+    <button class="btn ghost sm icon" ${editAttr}="${esc(job.id)}" title="Bearbeiten" aria-label="Bearbeiten">${icon("edit")}</button>
+    <button class="btn ghost sm icon" ${copyAttr}="${esc(job.id)}" title="Kopieren" aria-label="Kopieren">${icon("copy")}</button>
+    <button class="btn danger sm icon" ${delAttr}="${esc(job.id)}" title="Löschen" aria-label="Löschen">${icon("trash")}</button>`;
+}
+
 function jobRow(kind, job) {
   const live = jobLive(kind, job);
   const running = !!live.active;
   const dot = jobDot(kind, job);
-  const target = jobTargetText(kind, job);
-  const sources = jobSourcesText(kind, job);
-  const editAttr = kind === "restic" ? "data-edit-job" : "data-edit-sync";
-  const copyAttr = kind === "restic" ? "data-copy-job" : "data-copy-sync";
-  const delAttr = kind === "restic" ? "data-del-job" : "data-del-sync";
-  return `<div class="jobrow">
+  return `<div class="jobrow" data-job-key="${esc(kind)}:${esc(job.id)}">
     <div class="dot ${dot}"></div>
     <div>
       <div class="title">${esc(job.name || job.id)} <span class="badge">${jobTypeLabel(kind)}</span></div>
-      <div class="sub"><b>${esc(sources)}</b> → ${esc(target)} · ${esc(jobScheduleLabel(job))}${kind === "sync" && job.mode === "copy" ? " · kopieren" : ""}${running ? " · läuft gerade" : ""}</div>
-      ${jobProgressHtml(kind, job)}
-      ${jobErrorLine(kind, job)}
+      <div class="sub">${jobSubHtml(kind, job)}</div>
+      <div class="prog-slot">${jobProgressHtml(kind, job)}</div>
+      <div class="err-slot">${jobErrorLine(kind, job)}</div>
     </div>
-    <div class="when"><span class="lbl">Letzter Lauf</span>${esc(running ? "läuft" : (live.last || "–"))}</div>
-    <div class="acts">
-      ${running
-        ? `<button class="btn danger sm" data-cancel="${kind}" data-id="${esc(job.id)}">Abbrechen</button>`
-        : `<button class="btn sm" data-run="${kind}" data-id="${esc(job.id)}" ${job.enabled ? "" : "disabled"}>${kind === "restic" ? "Jetzt sichern" : "Jetzt abgleichen"}</button>`}
-      <button class="btn ghost sm icon" data-log-job="${kind}" data-id="${esc(job.id)}" title="Log anzeigen" aria-label="Log anzeigen">${icon("log")}</button>
-      ${live.failed || live.error ? `<button class="btn danger sm icon" data-error-job="${kind}" data-id="${esc(job.id)}" title="Fehlerdetails" aria-label="Fehlerdetails">${icon("error")}</button>` : ""}
-      <button class="btn ghost sm icon" ${editAttr}="${esc(job.id)}" title="Bearbeiten" aria-label="Bearbeiten">${icon("edit")}</button>
-      <button class="btn ghost sm icon" ${copyAttr}="${esc(job.id)}" title="Kopieren" aria-label="Kopieren">${icon("copy")}</button>
-      <button class="btn danger sm icon" ${delAttr}="${esc(job.id)}" title="Löschen" aria-label="Löschen">${icon("trash")}</button>
-    </div>
+    <div class="when"><span class="lbl">Letzter Lauf</span><span class="when-val">${esc(running ? "läuft" : (live.last || "–"))}</span></div>
+    <div class="acts" data-acts-key="${esc(jobActsKey(kind, job))}">${jobActsHtml(kind, job)}</div>
   </div>`;
 }
 
-function jobsListHtml() {
-  const entries = allJobEntries().filter(({ kind }) =>
+function filteredJobEntries() {
+  return allJobEntries().filter(({ kind }) =>
     jobFilter === "all" ||
     (jobFilter === "backup" && kind === "restic") ||
     (jobFilter === "sync" && kind === "sync"));
-  if (!entries.length) {
-    return `<div class="empty">${jobFilter === "backup" ? "Noch keine Backup-Jobs" : jobFilter === "sync" ? "Noch keine Sync-Jobs" : "Noch keine Jobs – legen Sie ein Backup oder einen Sync an."}</div>`;
-  }
+}
+function jobsEmptyHtml() {
+  return `<div class="empty">${jobFilter === "backup" ? "Noch keine Backup-Jobs" : jobFilter === "sync" ? "Noch keine Sync-Jobs" : "Noch keine Jobs – legen Sie ein Backup oder einen Sync an."}</div>`;
+}
+function jobsListHtml() {
+  const entries = filteredJobEntries();
+  if (!entries.length) return jobsEmptyHtml();
   return entries.map(({ kind, job }) => jobRow(kind, job)).join("");
 }
 
@@ -2274,12 +2297,42 @@ function refreshStatusView() {
     return;
   }
   if (page === "jobs") {
-    const list = $("jobs-list");
-    if (!list) return;
-    list.innerHTML = jobsListHtml();
-    wire();
+    refreshJobsList();
   }
   // Ziele, Wiederherstellen, Verlauf und Einstellungen hängen nicht am Live-Status.
+}
+
+function refreshJobsList() {
+  const list = $("jobs-list");
+  if (!list) return;
+  const entries = filteredJobEntries();
+  const keys = entries.map(({ kind, job }) => `${kind}:${job.id}`);
+  const rows = [...list.querySelectorAll("[data-job-key]")];
+  const current = rows.map(el => el.dataset.jobKey);
+  if (current.length !== keys.length || keys.some((k, i) => current[i] !== k)) {
+    list.innerHTML = entries.length ? entries.map(({ kind, job }) => jobRow(kind, job)).join("") : jobsEmptyHtml();
+    wire();
+    return;
+  }
+  for (const { kind, job } of entries) {
+    const key = `${kind}:${job.id}`;
+    const row = rows.find(el => el.dataset.jobKey === key);
+    if (!row) continue;
+    const live = jobLive(kind, job);
+    row.querySelector(".dot").className = `dot ${jobDot(kind, job)}`;
+    row.querySelector(".sub").innerHTML = jobSubHtml(kind, job);
+    row.querySelector(".prog-slot").innerHTML = jobProgressHtml(kind, job);
+    row.querySelector(".err-slot").innerHTML = jobErrorLine(kind, job);
+    row.querySelector(".when-val").textContent = live.active ? "läuft" : (live.last || "–");
+    const acts = row.querySelector(".acts");
+    const actsKey = jobActsKey(kind, job);
+    if (acts.dataset.actsKey !== actsKey) {
+      acts.dataset.actsKey = actsKey;
+      acts.innerHTML = jobActsHtml(kind, job);
+    }
+  }
+  // Handler neu binden, ohne die vorhandenen Buttons zu ersetzen.
+  wire();
 }
 
 function readSettings() {
@@ -2316,8 +2369,8 @@ async function doRun(kind, id) {
     await inv("run_job", { kind, id });
     toast("gestartet");
     syncActiveTimer(true);
-    await loadFast(); pruneManualRuns(); wasActive = activeKeys(st); render();
-    setTimeout(async () => { await loadFast(); pruneManualRuns(); wasActive = activeKeys(st); syncActiveTimer(wasActive.size > 0); render(); }, 1500);
+    await loadFast(); pruneManualRuns(); wasActive = activeKeys(st); refreshStatusView();
+    setTimeout(async () => { await loadFast(); pruneManualRuns(); wasActive = activeKeys(st); syncActiveTimer(wasActive.size > 0); refreshStatusView(); }, 1500);
   } catch (e) { manualRuns.delete(key); toast(String(e), true); }
 }
 
@@ -2337,8 +2390,8 @@ async function doCancel(kind, id) {
     toast(stopped ? "Lauf gestoppt" : (live.active ? "Lauf reagiert nicht – Log prüfen" : "Es läuft gerade nichts"), !!live.active);
     wasActive = activeKeys(st);
     syncActiveTimer(wasActive.size > 0);
-    render();
-    setTimeout(async () => { await loadFull(true); wasActive = activeKeys(st); syncActiveTimer(wasActive.size > 0); render(); }, 1200);
+    refreshStatusView();
+    setTimeout(async () => { await loadFull(true); wasActive = activeKeys(st); syncActiveTimer(wasActive.size > 0); refreshStatusView(); }, 1200);
   } catch (e) { toast(String(e), true); }
 }
 
