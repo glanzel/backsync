@@ -619,7 +619,10 @@ function humanNow() { return new Date().toLocaleString("de-DE"); }
 function statusMeta() {
   const el = $("meta");
   if (!st) { el.innerHTML = ""; return; }
-  el.innerHTML = `<b>${esc(st.now || "")}</b><br>Konfiguration in Datei`;
+  const html = `<b>${esc(st.now || "")}</b><br>Konfiguration in Datei`;
+  if (el._html === html) return;
+  el._html = html;
+  el.innerHTML = html;
 }
 
 /* ================= Rail (Timeline) ================= */
@@ -697,11 +700,11 @@ function jobLastRun(kind, job) {
   const live = jobLive(kind, job);
   return live.active ? "läuft" : (live.last || "–");
 }
-function jobProgressHtml(kind, job) {
+function jobProgressState(kind, job) {
   const live = jobLive(kind, job);
   const key = `${kind}:${job.id}`;
   const manual = manualRuns.has(key);
-  if (!live.active && !manual) return "";
+  if (!live.active && !manual) return { show: false };
   const progress = String(live.progress || "").trim();
   const started = String(live.last || "").trim();
   const base = live.active
@@ -709,13 +712,51 @@ function jobProgressHtml(kind, job) {
     : "wird gestartet …";
   if (manual) {
     const pct = progressPercent(progress);
-    const bar = pct == null
-      ? '<div class="pbar indeterminate"><div></div></div>'
-      : `<div class="pbar"><div style="width:${pct}%"></div></div>`;
-    const detail = progress ? ` · ${esc(progress)}` : (live.active ? " – warte auf Fortschritt …" : "");
-    return `${bar}<div class="prog">${esc(base)}${detail}</div>`;
+    const detail = progress ? ` · ${progress}` : (live.active ? " – warte auf Fortschritt …" : "");
+    return { show: true, manual: true, indeterminate: pct == null, pct: pct == null ? 0 : pct, text: `${base}${detail}` };
   }
-  return `<div class="prog">${esc(base)}${progress ? ` · ${esc(progress)}` : ""}</div>`;
+  return { show: true, manual: false, text: `${base}${progress ? ` · ${progress}` : ""}` };
+}
+function jobProgressHtml(kind, job) {
+  const st = jobProgressState(kind, job);
+  if (!st.show) return "";
+  if (!st.manual) return `<div class="prog">${esc(st.text)}</div>`;
+  const bar = st.indeterminate
+    ? '<div class="pbar indeterminate"><div></div></div>'
+    : `<div class="pbar"><div style="width:${st.pct}%"></div></div>`;
+  return `${bar}<div class="prog">${esc(st.text)}</div>`;
+}
+function setHtml(el, html) {
+  if (!el || el._html === html) return false;
+  el._html = html;
+  el.innerHTML = html;
+  return true;
+}
+function updateProgressSlot(slot, kind, job) {
+  if (!slot) return;
+  const st = jobProgressState(kind, job);
+  if (!st.show) {
+    if (slot._sig) { slot.innerHTML = ""; slot._sig = ""; }
+    return;
+  }
+  if (!st.manual) {
+    const html = `<div class="prog">${esc(st.text)}</div>`;
+    setHtml(slot, html);
+    slot._sig = "auto";
+    return;
+  }
+  const sig = st.indeterminate ? "i" : `p${st.pct}`;
+  const bar = slot.querySelector(".pbar");
+  if (bar && slot._sig === sig) {
+    const inner = bar.querySelector("div");
+    if (!st.indeterminate && inner) inner.style.width = `${st.pct}%`;
+    const prog = slot.querySelector(".prog");
+    if (prog) prog.textContent = st.text;
+    return;
+  }
+  slot._sig = sig;
+  slot._html = "";
+  slot.innerHTML = jobProgressHtml(kind, job);
 }
 function progressPercent(text) {
   const m = String(text || "").match(/(\d+(?:[.,]\d+)?)\s*%/);
@@ -778,16 +819,16 @@ function overviewRows() {
   }
   if (!entries.length) return `<div class="empty">Keine Einträge${filter === "issues" ? " – alles in Ordnung" : ""}</div>`;
   return `<div class="rowlist">${entries.map(({ kind, job }) => `
-    <div class="row" data-job-link="${kind}" style="cursor:pointer">
+    <div class="row" data-job-link="${kind}" data-row-key="${esc(kind)}:${esc(job.id)}" style="cursor:pointer">
       <div class="dot ${jobDot(kind, job)}"></div>
       <div class="main">
         <div class="title">${esc(job.name || job.id)} <span class="badge">${jobTypeLabel(kind)}</span></div>
         <div class="sub">${jobSubText(kind, job)}</div>
-        ${jobProgressHtml(kind, job)}
-        ${jobErrorLine(kind, job)}
+        <div class="prog-slot">${jobProgressHtml(kind, job)}</div>
+        <div class="err-slot">${jobErrorLine(kind, job)}</div>
       </div>
-      <div class="when">${esc(jobLastRun(kind, job))}</div>
-      <div class="act">
+      <div class="when"><span class="when-val">${esc(jobLastRun(kind, job))}</span></div>
+      <div class="act" data-act-key="${jobLive(kind, job).failed || jobLive(kind, job).error ? "1" : "0"}">
         ${jobLive(kind, job).failed || jobLive(kind, job).error ? `<button class="btn danger sm icon" data-error-job="${kind}" data-id="${esc(job.id)}" title="Fehlerdetails" aria-label="Fehlerdetails">${icon("error")}</button>` : ""}
       </div>
     </div>`).join("")}</div>`;
@@ -810,30 +851,30 @@ function pageOverview() {
   ].map(([id, l]) => `<button data-filter="${id}" class="${filter === id ? "on" : ""}">${l}</button>`).join("");
 
   return `
-    ${alarm}
-    <div class="hero">
+    <div id="overview-alarm">${alarm}</div>
+    <div class="hero" id="overview-hero">
       <h2>${protects ? "Alles ist geschützt" : "Es gibt etwas zu prüfen"}</h2>
       <p>${latest ? `Das letzte Backup wurde <b>${esc(latest)}</b> abgeschlossen.` : "Noch kein Backup abgeschlossen."}</p>
     </div>
     <div class="stats">
-      <div class="stat"><div class="n">${s.jobs_total || 0}</div><div class="k">Jobs</div></div>
-      <div class="stat"><div class="n">${(() => {
+      <div class="stat"><div class="n" id="stat-jobs">${s.jobs_total || 0}</div><div class="k">Jobs</div></div>
+      <div class="stat"><div class="n" id="stat-snapshots">${(() => {
         const n = (s.restic || []).reduce((a, j) => a + (j.snapshots || 0), 0);
         return s.partial && !n ? "–" : n;
       })()}</div><div class="k">Snapshots</div></div>
-      <div class="stat"><div class="n ok">${s.jobs_ok || 0}</div><div class="k">In Ordnung</div></div>
-      <div class="stat"><div class="n ${s.jobs_failed ? "bad" : ""}">${s.jobs_failed || 0}</div><div class="k">Probleme</div></div>
+      <div class="stat"><div class="n ok" id="stat-ok">${s.jobs_ok || 0}</div><div class="k">In Ordnung</div></div>
+      <div class="stat"><div class="n ${s.jobs_failed ? "bad" : ""}" id="stat-failed">${s.jobs_failed || 0}</div><div class="k">Probleme</div></div>
     </div>
     <div class="tabs">${tabs}</div>
-    ${overviewRows()}
-    ${(s.clouds || []).filter(c => c.ok).map(c => `
+    <div id="overview-rows">${overviewRows()}</div>
+    <div id="overview-clouds">${(s.clouds || []).filter(c => c.ok).map(c => `
       <div style="display:flex;align-items:center;gap:14px;padding:16px 4px;border-bottom:1px solid var(--line)">
         <div style="flex:1;font-size:12.5px;color:var(--muted)">Speicher <span class="mono">${esc(c.remote)}</span></div>
         <div style="width:220px;height:5px;background:#1a2229;border-radius:99px;overflow:hidden">
           <div style="width:${Math.max(1, c.percent).toFixed(1)}%;height:100%;background:var(--teal-light)"></div>
         </div>
         <div style="font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums">${esc(c.used)} / ${esc(c.total)}</div>
-      </div>`).join("")}
+      </div>`).join("")}</div>
   `;
 }
 
@@ -2292,14 +2333,82 @@ function refreshStatusView() {
   statusMeta();
   rail();
   if (page === "overview") {
-    const v = $("view");
-    if (v) { v.innerHTML = pageOverview(); wire(); }
+    refreshOverview();
     return;
   }
   if (page === "jobs") {
     refreshJobsList();
   }
   // Ziele, Wiederherstellen, Verlauf und Einstellungen hängen nicht am Live-Status.
+}
+
+function refreshOverview() {
+  const s = st || {};
+  const rowsEl = $("overview-rows");
+  if (!rowsEl) return;
+  let needWire = false;
+  if (filter === "checks") {
+    if (setHtml(rowsEl, overviewRows())) needWire = true;
+  } else {
+    let entries = allJobEntries();
+    if (filter === "issues") entries = entries.filter(({ kind, job }) => jobDot(kind, job) === "bad");
+    const keys = entries.map(({ kind, job }) => `${kind}:${job.id}`);
+    const rows = [...rowsEl.querySelectorAll("[data-row-key]")];
+    const current = rows.map(el => el.dataset.rowKey);
+    if (current.length !== keys.length || keys.some((k, i) => current[i] !== k)) {
+      rowsEl.innerHTML = overviewRows();
+      needWire = true;
+    } else {
+      for (const { kind, job } of entries) {
+        const key = `${kind}:${job.id}`;
+        const row = rows.find(el => el.dataset.rowKey === key);
+        if (!row) continue;
+        const live = jobLive(kind, job);
+        row.querySelector(".dot").className = `dot ${jobDot(kind, job)}`;
+        setHtml(row.querySelector(".sub"), jobSubText(kind, job));
+        updateProgressSlot(row.querySelector(".prog-slot"), kind, job);
+        setHtml(row.querySelector(".err-slot"), jobErrorLine(kind, job));
+        row.querySelector(".when-val").textContent = live.active ? "läuft" : (live.last || "–");
+        const act = row.querySelector(".act");
+        const actKey = live.failed || live.error ? "1" : "0";
+        if (act.dataset.actKey !== actKey) {
+          act.dataset.actKey = actKey;
+          act.innerHTML = actKey === "1"
+            ? `<button class="btn danger sm icon" data-error-job="${kind}" data-id="${esc(job.id)}" title="Fehlerdetails" aria-label="Fehlerdetails">${icon("error")}</button>`
+            : "";
+          needWire = true;
+        }
+      }
+    }
+  }
+  const protects = !s.alarm && !(s.jobs_failed > 0);
+  const latest = s.last_success || "";
+  const alarmJob = s.alarm
+    ? allJobEntries().find(({ job }) => s.alarm.includes(`${job.name || job.id}:`))
+    : null;
+  const alarm = s.alarm
+    ? `<div class="alarmbar"><div style="flex:1"><b>Aktueller Alarm</b>${esc(s.alarm)}</div>${alarmJob
+      ? `<button class="btn danger sm" data-error-job="${alarmJob.kind}" data-id="${esc(alarmJob.job.id)}">Details</button>` : ""}</div>` : "";
+  if (setHtml($("overview-alarm"), alarm)) needWire = true;
+  setHtml($("overview-hero"), `<h2>${protects ? "Alles ist geschützt" : "Es gibt etwas zu prüfen"}</h2><p>${latest ? `Das letzte Backup wurde <b>${esc(latest)}</b> abgeschlossen.` : "Noch kein Backup abgeschlossen."}</p>`);
+  const setText = (id, text) => { const el = $(id); if (el && el.textContent !== String(text)) el.textContent = text; };
+  setText("stat-jobs", s.jobs_total || 0);
+  const snap = (s.restic || []).reduce((a, j) => a + (j.snapshots || 0), 0);
+  setText("stat-snapshots", s.partial && !snap ? "–" : snap);
+  setText("stat-ok", s.jobs_ok || 0);
+  setText("stat-failed", s.jobs_failed || 0);
+  const failedEl = $("stat-failed");
+  if (failedEl) failedEl.className = `n${s.jobs_failed ? " bad" : ""}`;
+  const clouds = (s.clouds || []).filter(c => c.ok).map(c => `
+      <div style="display:flex;align-items:center;gap:14px;padding:16px 4px;border-bottom:1px solid var(--line)">
+        <div style="flex:1;font-size:12.5px;color:var(--muted)">Speicher <span class="mono">${esc(c.remote)}</span></div>
+        <div style="width:220px;height:5px;background:#1a2229;border-radius:99px;overflow:hidden">
+          <div style="width:${Math.max(1, c.percent).toFixed(1)}%;height:100%;background:var(--teal-light)"></div>
+        </div>
+        <div style="font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums">${esc(c.used)} / ${esc(c.total)}</div>
+      </div>`).join("");
+  setHtml($("overview-clouds"), clouds);
+  if (needWire) wire();
 }
 
 function refreshJobsList() {
@@ -2314,25 +2423,28 @@ function refreshJobsList() {
     wire();
     return;
   }
+  let actsChanged = false;
   for (const { kind, job } of entries) {
     const key = `${kind}:${job.id}`;
     const row = rows.find(el => el.dataset.jobKey === key);
     if (!row) continue;
     const live = jobLive(kind, job);
-    row.querySelector(".dot").className = `dot ${jobDot(kind, job)}`;
-    row.querySelector(".sub").innerHTML = jobSubHtml(kind, job);
-    row.querySelector(".prog-slot").innerHTML = jobProgressHtml(kind, job);
-    row.querySelector(".err-slot").innerHTML = jobErrorLine(kind, job);
+    const dot = row.querySelector(".dot");
+    dot.className = `dot ${jobDot(kind, job)}`;
+    setHtml(row.querySelector(".sub"), jobSubHtml(kind, job));
+    updateProgressSlot(row.querySelector(".prog-slot"), kind, job);
+    setHtml(row.querySelector(".err-slot"), jobErrorLine(kind, job));
     row.querySelector(".when-val").textContent = live.active ? "läuft" : (live.last || "–");
     const acts = row.querySelector(".acts");
     const actsKey = jobActsKey(kind, job);
     if (acts.dataset.actsKey !== actsKey) {
       acts.dataset.actsKey = actsKey;
       acts.innerHTML = jobActsHtml(kind, job);
+      acts._html = acts.innerHTML;
+      actsChanged = true;
     }
   }
-  // Handler neu binden, ohne die vorhandenen Buttons zu ersetzen.
-  wire();
+  if (actsChanged) wire();
 }
 
 function readSettings() {
